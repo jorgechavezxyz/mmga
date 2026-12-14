@@ -42,7 +42,9 @@ fi
     echo "pinned in mmga (GRUB 2.12, SeaBIOS and edk2 as coreboot 26.09 selects)."
 } > "$OUT/prebuilt/BUILDINFO"
 
-(cd "$OUT" && find prebuilt tools debs -type f ! -name SHA256SUMS 2>/dev/null | sort |
+dirs=(prebuilt tools)
+[ -d "$OUT/debs" ] && dirs+=(debs)
+(cd "$OUT" && find "${dirs[@]}" -type f ! -name SHA256SUMS | sort |
     xargs sha256sum > prebuilt/SHA256SUMS)
 echo "Kit written to $OUT:"
 ls -l "$OUT/prebuilt" "$OUT/tools"
