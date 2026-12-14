@@ -1,144 +1,179 @@
-# mmga: Make MacBook Great Again
+# mmga: Make MacBook Great Again (2026 refresh)
 
-> **WARNING!** Please DO NOT use mmga! If you want coreboot on your macbook
-> and it's listed as supported, read [this blog post](https://ch1p.io/coreboot-macbook-support/)
-> first or contact me by email.
+> **Read this first.** This is an unofficial fork of
+> [gch1p/mmga](https://github.com/gch1p/mmga). The original author asks people
+> [not to use mmga](https://ch1p.io/coreboot-macbook-support/). The MacBook
+> Air 5,2 coreboot port it relies on has **never been merged upstream**. This
+> fork carries it as a patch set on top of a pinned coreboot release. The
+> refreshed patches build-check their devicetree, but **nobody has flashed
+> this exact combination on real hardware yet**. Before you start, have a way
+> to recover with an external SPI programmer. See [Warning](#warning).
 
----
-
-**mmga** is a script to help flashing coreboot on some MacBook Air and Pro
-models without using external SPI programmer. See
+**mmga** is a script to help flashing coreboot on some MacBook Air models
+without using external SPI programmer. See
 [this blog post](https://ch1p.io/coreboot-macbook-internal-flashing/) on how to
 do the same manually.
 
+### What changed in this fork
+
+- **coreboot 26.09.** `./mmga fetch` checks out the `COREBOOT_TAG` release
+  and applies `patches/$MODEL/*.patch`. It no longer fetches a 2019 Gerrit
+  patch set from `master`, a branch that no longer exists.
+- **MacBook Air 5,2 port refreshed.** This is
+  [CB:32604](https://review.coreboot.org/c/coreboot/+/32604) patch set 42,
+  plus a follow-up patch that ports it to current coreboot APIs:
+  - `get_gpios()` was removed; it now uses `gpio_base2_value()`.
+  - It uses the new HDA verb table format.
+  - `xhci_overcurrent_mapping` was dropped.
+  - It uses devicetree refs and `LPC_IO()`, and puts the iGPU registers in
+    the igd scope.
+  - The duplicated AC/LID ACPI includes are gone.
+  - It adds the `hyper_threading` CMOS option.
+  - It applies the open review feedback on RAMCFG handling.
+- **RAM check before flashing.** If the soldered RAM is unsupported, coreboot
+  halts during RAM init and the laptop won't boot. `flash-stage1` and
+  `flash-stage2` now read the RAMCFG straps with `inteltool` and refuse to
+  flash an unsupported configuration. You can also run `./mmga check-ram` on
+  its own.
+- **Automatic write-protection check.** The script parses `flashrom` output
+  for PRx/FREG protections that overlap the regions about to be written. It
+  no longer relies on you reading the output yourself. Stage 2 is checked
+  too.
+- **Safer flashing order.** The flash descriptor is written last. If an
+  earlier write fails, the script stops instead of moving on.
+- **Other sanity checks.** The DMI product name must match `MODEL`. ROM sizes
+  are verified. The OEM dump is read twice and compared, and a sha256 is
+  saved and checked before `flash-oem`. You get warnings without
+  `iomem=relaxed` or on battery.
+- **edk2 (UEFI) payload** for stage 2 (`PAYLOAD=edk2`, MrChromebox's tree).
+  Stage 1 must still use GRUB or SeaBIOS (`STAGE1_PAYLOAD`), because edk2
+  doesn't fit in the stage 1 space.
+- **grub.cfg fixes.** It loads `usb_keyboard`, because the MacBook Air
+  keyboard is USB, not PS/2. It also loads the LUKS2/LVM/GPT modules and
+  searches `EFI/<distro>/grub.cfg`.
+- **Script bugs fixed:**
+  - `get_layout_region` had a bare `1` where it meant `exit 1`.
+  - The `BOARD_REFS` check had broken syntax.
+  - `git branch --list` was tested without quotes.
+  - `strrepeat` ignored its count argument.
+  - Unknown options were ignored.
+  - It used `make` without `-j`.
+  - It printed no hint when utilities weren't built (new `build-utils` action).
+- **MacBook Pro 8,1 and 10,1 removed.** Their Gerrit changes haven't been
+  ported to current coreboot. Use the original mmga with an old coreboot tree
+  for those.
+
+### Related work worth following
+
+- [CB:32604](https://review.coreboot.org/c/coreboot/+/32604), the MacBook Air
+  5,2 port. In November 2026 Zhaoming Luo, who runs this port on an MBA 5,2,
+  offered to take it over from Evgeny Zinoviev.
+- [CB:97974](https://review.coreboot.org/c/coreboot/+/97974), by Zhaoming
+  Luo: revives Evgeny's manual internal-flashing tutorial as coreboot
+  documentation, with review fixes. It describes the same procedure mmga
+  automates, and the author confirms it works on an MBA 5,2.
+- [CB:95387](https://review.coreboot.org/c/coreboot/+/95387), by Walter
+  Sonius: turns `macbookair4_2` into a shared `snb_ivb_macs` variant base.
+  If it's merged, the MBA 5,2 port will probably need to become a variant of
+  it, and these patches will need reworking.
+- [CB:88242](https://review.coreboot.org/c/coreboot/+/88242) (MacBook Pro
+  9,2) and [CB:88777](https://review.coreboot.org/c/coreboot/+/88777) (Mac
+  mini 6,1): other Ivy Bridge Mac ports under review.
+
 ### Supported devices
 
-As of time of writing, following devices are supported in coreboot. Other models
-might be supported in future.
-
-* MacBook Pro 8,1 (13'' Early 2011) (`macbookpro8_1`)<br>
-* MacBook Pro 10,1 (15'' Mid 2012 Retina) (`macbookpro10_1`)
-  
-  **Attention!** Not all memory configurations are supported, see
-  [here](#ram-configurations).<br>
-
-* MacBook Air 5,2 (13'' Mid 2012) (`macbookair5_2`)
+* MacBook Air 5,2 (13'' Mid 2012, A1466, board 820-3209) (`macbookair5_2`):
+  patched port, see above. According to the original author, Linux, Wi-Fi,
+  S3 suspend, both USB ports, the trackpad, graphics (libgfxinit), the
+  camera, the SD reader and usbdebug work. Thunderbolt doesn't work, and
+  headphone audio is known to sound bad.
+* MacBook Air 4,2 (13'' Mid 2011) (`macbookair4_2`): upstream coreboot, no
+  patches needed.
 
   **Attention!** Not all memory configurations are supported, see
-  [here](#ram-configurations).<br>
-
-* MacBook Air 4,2 (13'' Mid 2011) (`macbookair4_2`).
-  
-  **Attention!** Not all memory configurations are supported, see
-  [here](#ram-configurations).
-
-iMac 13,1 is a candidate for support too, but [coreboot port](https://review.coreboot.org/c/coreboot/+/38883)
-for this device is not actively maintained at the moment and it may fail to build.
-I'll add iMac 13,1 support later when it's fixed.
+  [RAM configurations](#ram-configurations).
 
 ### RAM configurations
 
-Models with soldered RAM are sold with different memory modules, manufactured by 
-different manufacturers. Not all of them are supported currently.
+The RAM is soldered, and Apple used chips from several vendors. Each
+configuration is identified by four GPIO straps (RAMCFG). The coreboot port
+needs a matching SPD for yours.
 
-To determine which memory you have in your MacBook, you can use `inteltool`
-and [this script](https://github.com/gch1p/get_macbook_ramcfg). You need to run
-them on the target machine.
+Check yours on the target machine, after `./mmga fetch` and
+`./mmga build-utils`:
 
-First, [download coreboot](#stage1) and build `inteltool`:
 ```console
-$ cd util/inteltool
-$ make -j4
+$ ./mmga check-ram
 ```
-
-Download the script and make it executable. Then run:
-```console
-$ sudo ./inteltool -g | /path/to/get_macbook_ramcfg -m MODEL
-```
-
-Replace `MODEL` with your MacBook model: `mbp101` for MacBook Pro 10,1, `mba52`
-for MacBook Air 5,2 and `mba42` for MacBook Air 4,2.
-
-Then check the tables below.
-
-#### MacBook Pro 10,1
-
-| RAM configuration | Supported |
-| ------------------|-----------|
-| 4g_hynix_1600s    | 🚫 No     |
-| 1g_samsung_1600   | 🚫 No     |
-| 4g_samsung_1600s  | 🚫 No     |
-| 1g_hynix_1600     | 🚫 No     |
-| 4g_elpida_1600s   | 🚫 No     |
-| 2g_samsung_1600   | 🚫 No     |
-| 2g_samsung_1333   | 🚫 No     |
-| 2g_hynix_1600     | ✅ Yes    |
-| 4g_samsung_1600   | 🚫 No     |
-| 4g_hynix_1600     | ✅ Yes    |
-| 2g_elpida_1600s   | 🚫 No     |
-| 2g_elpida_1600    | 🚫 No     |
-| 4g_elpida_1600    | 🚫 No     |
-| 2g_samsung_1600s  | 🚫 No     |
-| 2g_hynix_1600s    | 🚫 No     |
 
 #### MacBook Air 5,2
 
-| RAM configuration | Supported |
-|-------------------|-----------|
-| 4g_hynix          | ✅ Yes    |
-| 8g_hynix          | 🚫 No     |
-| 4g_samsung        | ✅ Yes    |
-| 8g_samsung        | 🚫 No     |
-| 4g_elpida         | 🚫 No     |
-| 8g_elpida         | 🚫 No     |
+| RAMCFG | Memory                     | Supported |
+|--------|----------------------------|-----------|
+| 0      | 4 GiB Hynix                | ✅ Yes    |
+| 1      | 4 GiB Micron               | ✅ Yes    |
+| 2      | 4 GiB Samsung / 8 GiB Hynix | ✅ Yes   |
+| 4      | 4 GiB Samsung / 8 GiB Hynix | ✅ Yes   |
+| 6      | 8 GiB Samsung              | 🚫 No     |
+| 3/12   | 4 GiB Elpida               | 🚫 No     |
+| 7/14   | 8 GiB Elpida               | 🚫 No     |
+
+Sources disagree on which of RAMCFG 2 and 4 is 4 GiB Samsung and which is
+8 GiB Hynix. Both use the same SPD, so this doesn't matter in practice. The
+8 GiB Hynix configuration was
+[reported working](https://review.coreboot.org/c/coreboot/+/32604) with that
+SPD.
 
 #### MacBook Air 4,2
 
-| RAM configuration | Supported |
-|-------------------|-----------|
-| 2g_hynix          | 🚫 No     |
-| 4g_hynix          | 🚫 No     |
-| 2g_samsung        | 🚫 No     |
-| 4g_samsung        | ✅ Yes    |
-| 2g_micron         | 🚫 No     |
-| 4g_elpida         | 🚫 No     |
+| RAMCFG | Memory        | Supported |
+|--------|---------------|-----------|
+| 0      | 2 GiB Hynix   | 🚫 No     |
+| 2      | 4 GiB Hynix   | 🚫 No     |
+| 4      | 2 GiB Samsung | 🚫 No     |
+| 6      | 4 GiB Samsung | ✅ Yes    |
+| 8      | 2 GiB Micron  | 🚫 No     |
+| 14     | 4 GiB Elpida  | 🚫 No     |
 
----
+If your memory isn't supported, collect the output of
+`sudo inteltool -g`, `sudo inteltool -m` and `sudo dmidecode --type 17`, and
+share it on [CB:32604](https://review.coreboot.org/c/coreboot/+/32604) or the
+coreboot mailing list. That's how 4 GiB Micron support was added in 2023.
 
-If your found out that your MacBook's memory is not supported, you can help 
-supporting it. Run `sudo inteltool -m`, save output to a text file and create a
-new issue specifying your MacBook model, memory configuration name with the text
-file attached.
-
+You can set `MMGA_FORCE_RAMCFG=1` to skip the RAM check, but only if you have
+an external programmer ready.
 
 ### System requirements
 
-* Recent Linux distribution booted with `iomem=relaxed` kernel parameter
-  (required for internal programmer to work);
-* Build dependencies. Here's a list for Debian-based distros:
+* A recent Linux distribution, booted with the `iomem=relaxed` kernel
+  parameter. The internal programmer needs it.
+* Build dependencies. For Debian-based distros:
     ```
-    # apt install bison build-essential curl flex git gnat libncurses5-dev m4 zlib1g-dev make libpci-dev libusb-1.0-0-dev
+    # apt install bison build-essential curl flex git gnat libncurses-dev m4 zlib1g-dev make libpci-dev libusb-1.0-0-dev python3 meson ninja-build pkg-config
     ```
 
     If you plan to use GRUB2 as a payload:
     ```
-    # apt install libfreetype-dev unifont autoconf
+    # apt install libfreetype-dev unifont autoconf automake gettext
     ```
 
-    On other distros package names might differ. Be sure to install **gnat**
-    prior to building coreboot toolchain.
+    If you plan to use edk2 as a payload:
+    ```
+    # apt install nasm uuid-dev
+    ```
+
+    Package names differ on other distros. Be sure to install **gnat** before
+    building the coreboot toolchain: libgfxinit (graphics init) is written in
+    Ada.
 
 ### Building flashrom
 
-First of all, grab recent flashrom sources and build it:
+flashrom 1.3 or newer is required. Recent distribution packages are fine.
+Otherwise:
 ```
 $ git clone https://review.coreboot.org/flashrom.git && cd flashrom
-$ make
-```
-
-Optionally, install it to `/usr/local/sbin`:
-```
-$ sudo make install
+$ meson setup builddir && meson compile -C builddir
+$ sudo meson install -C builddir
 ```
 
 ## How it works
@@ -223,9 +258,10 @@ the size of resulting image is ~92 KiB. We also have to allocate the remaining
 in future. So we just mark it as `pd`, which is commonly used for "Platform Data".
 
 After the new layout is ready, we build small coreboot ROM that fits into the
-allocated 892 KiB bios region. Then we flash **`fd`** (`0x0000-0x0fff`),
-**`me`** (`0x1000-0x20fff`) and **`bios`** (`0x21000-0xfffff`) according to the
-new layout. On the next cold boot, coreboot will be loaded from the
+allocated 892 KiB bios region. Then we flash **`me`** (`0x1000-0x20fff`), **`bios`** (`0x21000-0xfffff`) and,
+last, **`fd`** (`0x0000-0x0fff`) according to the new layout. The descriptor goes
+last so that the old layout stays in effect if writing one of the other regions
+fails. On the next cold boot, coreboot will be loaded from the
 `0x21000-0xfffff` region, and the old firmware, which still resides in
 `0x190000-0x7fffff`, will be ignored. This is **stage1**.
 
@@ -239,12 +275,12 @@ chip again, and the new layout looks like this:
 ```
 
 It's almost the same, except that `bios` fills all the remaining space. Then we
-build coreboot again, flash `fd`, `me` and `bios` and power off again. On the
+build coreboot again, flash `me`, `bios` and `fd` and power off again. On the
 next cold boot we will have completely corebooted MacBook. This is **stage2**.
 
 ## Usage instructions
 
-The **mmga** script automates steps described above and does all the dirty work.
+The **mmga** script automates the steps described above.
 
 ### Usage:
 
@@ -252,162 +288,142 @@ The **mmga** script automates steps described above and does all the dirty work.
 ./mmga <options> ACTION
 ```
 
-##### Options:
-
 ```
--h, --help: show help
-```
+setup actions:
+             fetch: check out coreboot $COREBOOT_TAG and apply board patches
+       build-utils: build ifdtool, cbfstool and inteltool
+         check-ram: check that the soldered RAM is supported
 
-##### stage1 actions:
+stage1 actions:
+              dump: dump flash content (read twice and compared)
+    prepare-stage1: patch IFD, neutralize and truncate ME
+     config-stage1: make coreboot config (for manual use)
+      build-stage1: make config and build ROM (for auto use)
+      flash-stage1: flash ROM
 
-```
-          dump: dump flash contents
-         fetch: fetch board tree from Gerrit (if needed)
-prepare-stage1: patch IFD, neutralize and truncate ME
- config-stage1: make coreboot config (for manual use)
-  build-stage1: make config and build ROM (for auto use)
-  flash-stage1: flash ROM ($COREBOOT_PATH/build/coreboot.rom)
-```
+stage2 actions:
+    prepare-stage2: patch IFD if needed
+     config-stage2: make coreboot config (for manual use)
+      build-stage2: make config and build ROM (for auto use)
+      flash-stage2: flash ROM
 
-##### stage2 actions:
-
-```
-prepare-stage2: patch IFD (if needed)
- config-stage2: make coreboot config (for manual use)
-  build-stage2: make config and build ROM (for auto use)
-  flash-stage2: flash ROM ($COREBOOT_PATH/build/coreboot.rom)
-```
-
-##### other actions:
-
-```
-     flash-oem: flash OEM firmware back
+other actions:
+         flash-oem: flash OEM firmware back
 ```
 
 ### Warning
 
-You **should** have external means of flashing for a backup, **just in case**.
-The procedure described above is quite delicate and error-prone and any mistake
-may lead to a brick. In that case, you should have a copy of your original ROM
-**on external drive**. Please make a backup of `work/oem/dump.bin` after
-running `mmga dump`, or just copy the whole mmga directory.
+You **should** have an external way to flash, **just in case**. The procedure
+is delicate, and any mistake can brick the laptop. Keep a copy of your
+original ROM (`work/oem/`) **on an external drive**.
 
-These posts may be a little helpful if you ever need to flash externally:
-
-- [MacBook Air 5,2](https://ch1p.io/coreboot-mba52-flashing/)
-- [MacBook Pro 10,1](https://ch1p.io/coreboot-mbp101-flashing/)
+On the MacBook Air 5,2 the flash chip is a WSON-8 package with no SOIC clip
+option. External flashing needs a soldered or pogo-pin connection; see
+[this post](https://ch1p.io/coreboot-mba52-flashing/) and
+`Documentation/mainboard/apple/macbookair5_2.md` in the patched coreboot tree.
+The original author recommends an FT2232H-based programmer or a Raspberry Pi
+over a CH341A, and advises against in-system programming (ISP) on these
+boards.
 
 ### Choosing the payload
 
-Currently, SeaBIOS and GRUB are supported by mmga. SeaBIOS supports legacy boot,
-it will most probably boot from an old school MBR partition. On the other hand,
-it may not boot from GPT (I'm not sure about it, correct me if you know more)
-and certainly it will not boot an EFI installation.
+* **GRUB** (default) boots Linux directly from coreboot, including encrypted
+  `/boot`. It's also the recommended stage 1 payload.
+* **SeaBIOS** provides legacy BIOS boot (MBR, or GPT with a BIOS boot
+  partition). The internal-keyboard bug in older SeaBIOS versions is fixed:
+  the keyboard was confirmed working with SeaBIOS 1.17.0 on a MacBook Air
+  5,2.
+* **edk2** (`PAYLOAD=edk2`, stage 2 only) gives you UEFI, so existing EFI
+  installs keep booting. It's built from MrChromebox's edk2 tree.
 
-Sometimes GRUB is a better choice, but it all depends on your system. If you are
-not sure, do some research before flashing or seek for help.
-
-It may be a good idea to prepare a USB drive with some live system. I can imagine
-a situation where you have chosen the wrong payload and cannot boot into your
-system after power off/on cycle to complete the second stage, because, for instance,
-SeaBIOS doesn't recognize your partition. In that case, you could try to boot
-from live USB to fix your system (if possible) or to complete second stage and
-change the payload.
-
-Of course, in order to do that, you should backup the whole mmga directory after
-the completion of the first stage but **before** the reboot.
-
-**Attention!** Recent SeaBIOS versions break internal keyboard and touchpad on
-MacBooks, for now it's recommended to use GRUB until it's fixed.
+The stage 1 payload has to boot a Linux system on which you can run stage 2.
+Prepare a live USB drive, and back up the whole mmga directory after stage 1
+but **before** powering off.
 
 ### Configuration
 
-Before you start, you have to update variables the `config.inc` file:
-- **`PAYLOAD`**: which payload to use, supported values are `grub` and `seabios`
-- **`MODEL`**: put your macbook model here, example: `macbookair5_2`
-- **`GRUB_CFG_PATH`**: only if you use `grub` payload; if empty, default
-  `grub.cfg` will be used
-- **`COREBOOT_PATH`**: path to cloned coreboot repository (see below)
-- **`FLASHROM`**: path to flashrom binary
-- **`FLASHROM_ARGS`**: in case if flashrom detects multiple flash chips, put
+Before you start, update the variables in `config.inc`:
+- **`MODEL`**: your MacBook model, for example `macbookair5_2`
+- **`PAYLOAD`**: the stage 2 payload: `grub`, `seabios` or `edk2`
+- **`STAGE1_PAYLOAD`**: the stage 1 payload: `grub` or `seabios`
+- **`GRUB_CFG_PATH`**: GRUB only; if empty, the default `grub.cfg` is used
+- **`COREBOOT_PATH`**: path to the cloned coreboot repository (see below)
+- **`COREBOOT_TAG`**: the coreboot release the patches target. Don't change
+  it unless you've updated the patches.
+- **`FLASHROM`**: path to the flashrom binary
+- **`FLASHROM_ARGS`**: if flashrom detects multiple flash chips, put
   `"-c CHIP_MODEL"` here
-- **`STAGE2_USE_FULL_ME`**: if you want to use original Intel ME image in the
-  final ROM for some reason, set to `1`
+- **`STAGE2_USE_FULL_ME`**: set to `1` if you want the original Intel ME
+  image in the final ROM
 
 #### stage1
 
-Get coreboot:
+Get coreboot, check out the right release with the board patches, and build
+the utilities and toolchain. You must have gnat installed:
 ```
-$ git clone --recurse-submodules https://review.coreboot.org/coreboot.git && cd coreboot
-```
-
-Build coreboot toolchain. You must have gnat compiler installed, it is required
-for graphics initialization (libgfxinit is written in Ada):
-```
-$ make crossgcc-i386 CPUS=$(nproc)
-$ make iasl
+$ git clone https://review.coreboot.org/coreboot.git
+$ ./mmga fetch
+$ ./mmga build-utils
+$ cd $COREBOOT_PATH && make crossgcc-i386 CPUS=$(nproc) && make iasl
 ```
 
-Dump the flash chip contents:
+Check the memory:
 ```
-# ./mmga dump
+$ ./mmga check-ram
 ```
 
-**Create a backup of the stock ROM dump on external drive!**
+Dump the flash chip:
+```
+$ ./mmga dump
+```
 
-Create patched FD and neutralize ME:
+**Copy `work/oem` to an external drive!**
+
+Create a patched FD and neutralize the ME:
 ```
 $ ./mmga prepare-stage1
 ```
 
-If your board's port hasn't been merged to coreboot master yet or you don't know,
-run:
-```
-$ ./mmga fetch
-```
-
-Create coreboot config and build the ROM:
+Create the coreboot config and build the ROM:
 ```
 $ ./mmga build-stage1
 ```
 
-(If you're experienced coreboot user or developer, you may want to configure and
-build coreboot yourself. In that case, run `config-stage1` instead of
-`build-stage1`. It will create config that you can then copy to `$COREBOOT_PATH`,
-make your changes and build.)
+(If you're an experienced coreboot user, run `config-stage1` instead of
+`build-stage1`. It writes `work/config`, which you can copy to
+`$COREBOOT_PATH/.config`, adjust and build yourself.)
 
-Flash it:
+Make sure you did a **cold boot**, not a resume from suspend. Then flash it:
 ```
-# ./mmga flash-stage1
+$ ./mmga flash-stage1
 ```
 
-If it's done and there were no errors, you have to **shutdown** the laptop.
-Do not reboot, the new flash descriptor is only active after cold boot, so it
-won't work and may lead to weird stuff as you've just messed with firmware. Wait
-a few seconds and power it back on.
+If there were no errors, **shut down** the laptop. Don't reboot: the new flash
+descriptor only takes effect after a cold boot. Wait a few seconds and power
+it back on.
 
 #### stage2
 
-Make patched flash descriptor for the next flash:
+Booted into stage 1 coreboot, make a patched flash descriptor for the next
+flash:
 ```
 $ ./mmga prepare-stage2
 ```
 
-Create new coreboot config and build the ROM (for experienced users,
-`config-stage2` is also available):
+Create the new coreboot config and build the ROM:
 ```
 $ ./mmga build-stage2
 ```
 
 Flash it:
 ```
-# ./mmga flash-stage2
+$ ./mmga flash-stage2
 ```
 
-This may take a while, don't interrupt it and let it finish.
+This may take a while. Don't interrupt it.
 
-Again, if there were no errors, power off the machine again, wait a few seconds,
-and power on.
+If there were no errors, power off the machine again, wait a few seconds and
+power it on.
 
 ## FAQ
 
@@ -417,36 +433,20 @@ No, but it might be possible to support it.
 
 **Will macOS continue to work with coreboot?**
 
-No. It's theoretically possible to turn a corebooted MacBook into a hackintosh
-by using TianoCore and Clover or OpenCore. Basically, if you want to use macOS,
-don't install coreboot.
-
-**Switching between iGPU and dGPU on MacBook Pro 10,1**
-
-Last time I checked, [hacks](https://wiki.archlinux.org/index.php/MacBookPro10,x#Graphics_2)
-were needed to use Linux with integrated GPU on this model. It seems that Apple EFI
-forces dGPU when OS is not macOS. I've integrated hybrid graphics driver into
-coreboot, it automatically switches to the configured GPU and you don't need to
-care about it anymore. By default, integrated GPU is used. The setting is stored
-in CMOS and you can change it with `nvramtool`.
-
-Note that to use discrete GPU you need to extract VGA ROM from the stock firmware
-dump and add it to CBFS, and configure coreboot to run VGA Option ROMs.
+No. In theory you could turn a corebooted MacBook into a hackintosh with the
+edk2 payload and OpenCore. In practice, if you want macOS, don't install
+coreboot.
 
 ## TODO
 
 - Support custom FMAP for larger first-stage `bios` partition
-- Support multiple payloads at once
-- Support TianoCore as a payload
+- Port MacBook Pro 8,1 / 10,1 and iMac 13,1 patches to current coreboot
 
 ## Misc
 
-The script was tested on MacBook Air 5,2, MacBook Pro 8,1 and MacBook Pro 10,1.
-If you have successfully corebooted your macbook with it and it worked, please
-let me know.
-
-If you have any problems, contact me via GitHub issues or by email (see the
-copyright header in the script).
+The original script was tested on MacBook Air 5,2, MacBook Pro 8,1 and
+MacBook Pro 10,1. This fork's coreboot 26.09 patches have not been
+hardware-tested yet. If you use it, please report the result.
 
 ## License
 

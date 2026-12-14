@@ -3,6 +3,7 @@
 # mmga: Make MacBook Great Again
 #
 # Copyright (C) 2019, 2021 Evgeny Zinoviev <me@ch1p.io>
+# Copyright (C) 2026 mmga contributors
 #
 # This program is free software; you can redistribute it and/or
 # modify it under the terms of the GNU General Public License as
@@ -14,85 +15,137 @@
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 # GNU General Public License for more details.
 
-set -e
+set -eo pipefail
 trap 'onerror ${LINENO}' ERR
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-. $DIR/config.inc
+# shellcheck source=config.inc
+. "$DIR/config.inc"
 
-VERSION="0.2"
+VERSION="0.3"
 WORK_DIR="$DIR/work"
+PATCHES_DIR="$DIR/patches"
 
-CBOL=$(tput bold)
-CRST=$(tput sgr0)
-CRED=$(tput setaf 1)
-CGRN=$(tput setaf 2)
-CYAN=$(tput setaf 6)
+FLASH_SIZE=$((8 * 1024 * 1024))
+STAGE1_ROM_SIZE=$((1024 * 1024))
+STAGE1_ME_MAX=$((128 * 1024))
 
-declare -A BOARD_REFS=(
-    [macbookair5_2]="refs/changes/04/32604/33"
-    [macbookpro8_1]="refs/changes/51/33151/3"
-    [macbookpro10_1]="refs/changes/73/32673/30"
+if [ -t 1 ] && command -v tput >/dev/null 2>&1; then
+    CBOL=$(tput bold); CRST=$(tput sgr0)
+    CRED=$(tput setaf 1); CGRN=$(tput setaf 2); CYAN=$(tput setaf 6)
+else
+    CBOL=; CRST=; CRED=; CGRN=; CYAN=
+fi
+
+# Value of /sys/class/dmi/id/product_name for every supported model. Apple
+# firmware and coreboot (MAINBOARD_PART_NUMBER) both report the same string.
+declare -A MODEL_DMI=(
+    [macbookair4_2]="MacBookAir4,2"
+    [macbookair5_2]="MacBookAir5,2"
+)
+
+# RAMCFG values (GPIO strap, see check-ram) that the coreboot port has an SPD
+# for. Any other value makes coreboot die() in romstage, i.e. a brick that
+# needs an external programmer to recover.
+declare -A MODEL_RAMCFG_OK=(
+    [macbookair4_2]="6"
+    [macbookair5_2]="0 1 2 4"
+)
+
+# GPIOs carrying RAMCFG, least significant bit first. They live in GP_LVL3
+# (GPIO64..GPIO75) on Cougar Point and Panther Point.
+declare -A MODEL_RAMCFG_GPIOS=(
+    [macbookair4_2]="71 70 69 68"
+    [macbookair5_2]="71 70 69 68"
+)
+
+# RAMCFG -> name, as Apple calls it. Index = RAMCFG.
+declare -A MODEL_RAMCFG_NAMES=(
+    [macbookair4_2]="2g_hynix - 4g_hynix - 2g_samsung - 4g_samsung - 2g_micron - - - - - 4g_elpida"
+    [macbookair5_2]="4g_hynix 4g_micron 4g_samsung_or_8g_hynix - 4g_samsung_or_8g_hynix - 8g_samsung - - - - - 4g_elpida - 8g_elpida"
 )
 
 onerror() {
     local parent_lineno="$1"
-    local message="$2"
-    local code="${3:-1}"
-
-    echo "${CRED}${CBOL}caught error on line $parent_lineno${CRST}"
-    if [ ! -z "$message" ]; then
-        echo "${CRED}$message${CRST}"
-    fi
-    echo "exiting with code $code"
-    exit $code
+    echo "${CRED}${CBOL}caught error on line $parent_lineno${CRST}" 1>&2
+    echo "exiting with code 1" 1>&2
+    exit 1
 }
 
 echoerr() {
-    echo "${CRED}${CBOL}ERROR: $@${CRST}" 1>&2
+    echo "${CRED}${CBOL}ERROR: $*${CRST}" 1>&2
+}
+
+echowarn() {
+    echo "${CRED}WARNING: $*${CRST}" 1>&2
 }
 
 echoinf() {
-    echo "${CGRN}$@${CRST}"
+    echo "${CGRN}$*${CRST}"
 }
 
 echotitle() {
-    echo "${CGRN}>> ${CBOL}$@${CRST}"
+    echo "${CGRN}>> ${CBOL}$*${CRST}"
+}
+
+die() {
+    echoerr "$@"
+    exit 1
 }
 
 strrepeat() {
     local str="$1"
     local n="$2"
-    for i in {1..80}; do
+    local i
+    for ((i = 0; i < n; i++)); do
         echo -n "$str"
     done
 }
 
+filesize() {
+    wc -c < "$1" | tr -d ' '
+}
+
+nproc_safe() {
+    nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2
+}
+
+# Ask the user to type YES. Returns non-zero otherwise.
+confirm() {
+    local ans
+    echo -n "$1 Type uppercase yes to continue: "
+    read -r ans
+    [[ "$ans" == "YES" ]]
+}
+
 validate_model() {
     if [ -z "$MODEL" ]; then
-        echoerr "MODEL is not set."
-        exit 1
-    elif [ ! -f "$DIR/config/$MODEL" ]; then
-        echoerr "Model \"$MODEL\" is not supported"
-        exit 1
+        die "MODEL is not set in config.inc."
+    elif [ ! -f "$DIR/config/$MODEL" ] || [ -z "${MODEL_DMI[$MODEL]:-}" ]; then
+        die "Model \"$MODEL\" is not supported. Supported: ${!MODEL_DMI[*]}"
     fi
 }
 
 validate_payload() {
-    case "$PAYLOAD" in
-        grub)
-            if [ ! -z "$GRUB_CFG_PATH" ] && [ ! -f "$GRUB_CFG_PATH" ]; then
-                echoerr "GRUB_CFG_PATH: $GRUB_CFG_PATH not found"
-                exit 1
-            fi
-            ;;
-        seabios)
-            ;;
-        *)
-            echoerr "Unknown payload \"$PAYLOAD\""
-            exit 1
-            ;;
-    esac
+    local var="$1"
+    local value="$2"
+    local allowed="$3"
+    local p
+    for p in $allowed; do
+        [[ "$value" == "$p" ]] && return 0
+    done
+    die "$var: unknown or unsupported payload \"$value\" (allowed: $allowed)"
+}
+
+validate_payloads() {
+    # Stage 1 has to fit in ~830 KiB together with coreboot itself, which
+    # rules out edk2.
+    validate_payload STAGE1_PAYLOAD "$STAGE1_PAYLOAD" "grub seabios"
+    validate_payload PAYLOAD "$PAYLOAD" "grub seabios edk2"
+    if [[ "$PAYLOAD" == "grub" || "$STAGE1_PAYLOAD" == "grub" ]] &&
+       [ -n "$GRUB_CFG_PATH" ] && [ ! -f "$GRUB_CFG_PATH" ]; then
+        die "GRUB_CFG_PATH: $GRUB_CFG_PATH not found"
+    fi
 }
 
 # $1: config variable name
@@ -101,19 +154,213 @@ validate_executable() {
     local var="$1"
     local path="$2"
     if [ ! -x "$path" ]; then
-        echoerr "$var: \"$path\" not found"
-        exit 1
+        if [[ "$path" == "$COREBOOT_PATH"/util/* ]]; then
+            die "$var: \"$path\" not found. Run \"./mmga build-utils\" first."
+        fi
+        die "$var: \"$path\" not found or not executable"
     fi
 }
 
 validate_coreboot_path() {
     if [ -z "$COREBOOT_PATH" ]; then
-        echoerr "COREBOOT_PATH is not set."
-        exit 1
+        die "COREBOOT_PATH is not set in config.inc."
     elif [ ! -d "$COREBOOT_PATH" ]; then
-        echoerr "COREBOOT_PATH: \"$COREBOOT_PATH\" not found"
-        exit 1
+        die "COREBOOT_PATH: \"$COREBOOT_PATH\" not found"
     fi
+}
+
+validate_toolchain() {
+    if [ ! -x "$COREBOOT_PATH/util/crossgcc/xgcc/bin/i386-elf-gcc" ]; then
+        die "coreboot toolchain not found. In $COREBOOT_PATH run:
+    make crossgcc-i386 CPUS=$(nproc_safe)
+    make iasl"
+    fi
+}
+
+# Refuse to touch the flash on anything but the configured model.
+check_machine() {
+    local expected="${MODEL_DMI[$MODEL]}"
+    local actual
+    actual=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)
+    if [[ "$actual" != "$expected" ]]; then
+        if [[ "${MMGA_SKIP_MODEL_CHECK:-0}" == "1" ]]; then
+            echowarn "DMI product name is \"$actual\", expected \"$expected\" (ignored)"
+        else
+            die "This machine reports \"$actual\", but MODEL=$MODEL expects \"$expected\".
+Refusing to continue. Set MMGA_SKIP_MODEL_CHECK=1 only if you know why."
+        fi
+    fi
+
+    if ! grep -qw "iomem=relaxed" /proc/cmdline 2>/dev/null; then
+        echowarn "kernel was not booted with iomem=relaxed; flashrom may fail to access the chip"
+    fi
+
+    local ac
+    for ac in /sys/class/power_supply/*/online; do
+        [ -f "$ac" ] || continue
+        if [[ "$(cat "$ac")" != "1" ]]; then
+            echowarn "AC adapter is not connected. Plug it in before flashing."
+        fi
+        break
+    done
+}
+
+# Read GP_LVL3 via inteltool and print RAMCFG as a decimal number.
+read_ramcfg() {
+    local out reg gpios bit gpio value
+    out=$(sudo "$INTELTOOL" -g) || die "inteltool -g failed"
+    reg=$(echo "$out" | awk '/\((GP_LVL3|GPIO_LVL3)\)/ { print $2; exit }')
+    if [ -z "$reg" ]; then
+        die "could not find GP_LVL3 in inteltool output"
+    fi
+    reg=$((reg))
+    gpios=(${MODEL_RAMCFG_GPIOS[$MODEL]})
+    value=0
+    for bit in "${!gpios[@]}"; do
+        gpio=${gpios[$bit]}
+        value=$(( value | (((reg >> (gpio - 64)) & 1) << bit) ))
+    done
+    echo "$value"
+}
+
+# $1: RAMCFG
+ramcfg_name() {
+    local names
+    names=(${MODEL_RAMCFG_NAMES[$MODEL]})
+    local name="${names[$1]:-}"
+    if [ -z "$name" ] || [[ "$name" == "-" ]]; then
+        echo "unknown"
+    else
+        echo "$name"
+    fi
+}
+
+# $1: RAMCFG
+ramcfg_supported() {
+    local v
+    for v in ${MODEL_RAMCFG_OK[$MODEL]}; do
+        [[ "$v" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+check_ram() {
+    validate_executable INTELTOOL "$INTELTOOL"
+    local ramcfg
+    ramcfg=$(read_ramcfg) || die "could not read RAMCFG"
+    [[ "$ramcfg" =~ ^[0-9]+$ ]] || die "could not read RAMCFG"
+    echo "RAMCFG=$ramcfg ($(ramcfg_name "$ramcfg"))"
+    if ramcfg_supported "$ramcfg"; then
+        echoinf "This memory configuration is supported by the $MODEL port."
+        return 0
+    fi
+    echoerr "This memory configuration is NOT supported by the $MODEL port."
+    echoerr "coreboot would halt during RAM init and the laptop would not boot."
+    echoerr "To help add support, share the output of:"
+    echoerr "    sudo inteltool -g; sudo inteltool -m; sudo dmidecode --type 17"
+    if [[ "${MMGA_FORCE_RAMCFG:-0}" == "1" ]]; then
+        echowarn "MMGA_FORCE_RAMCFG=1 is set, continuing anyway."
+        return 0
+    fi
+    return 1
+}
+
+# Parse "flashrom -p internal" output and fail if any write-protected range
+# overlaps one of the ranges passed as "start-end" (hex) arguments.
+# $1: flashrom output
+# $@: ranges
+check_protections() {
+    local out="$1"
+    shift
+    local line range ps pe rs re bad=0
+    while IFS= read -r line; do
+        [[ "$line" =~ (read-only|locked) ]] || continue
+        [[ "$line" =~ (0x[0-9a-fA-F]+)-(0x[0-9a-fA-F]+) ]] || continue
+        ps=$((BASH_REMATCH[1]))
+        pe=$((BASH_REMATCH[2]))
+        for range in "$@"; do
+            rs=$((${range%-*}))
+            re=$((${range#*-}))
+            if (( ps <= re && pe >= rs )); then
+                echoerr "protected range $(printf '0x%x-0x%x' $ps $pe) overlaps $range"
+                bad=1
+            fi
+        done
+    done <<< "$out"
+    return $bad
+}
+
+# $1: layout file
+# $@: region names
+layout_ranges() {
+    local layout="$1"
+    shift
+    local reg range
+    [ -f "$layout" ] || die "layout file $layout doesn't exist"
+    for reg in "$@"; do
+        range=$(awk -v r="$reg" '$2 == r { print $1; exit }' "$layout")
+        [ -n "$range" ] || die "region $reg not found in $layout"
+        echo "0x${range%%:*}-0x${range##*:}"
+    done
+}
+
+flashrom_probe() {
+    sudo "$FLASHROM" $FLASHROM_ARGS -p internal:laptop=force_I_want_a_brick 2>&1 || true
+}
+
+# $1: layout file whose fd/me/bios regions are going to be written
+# $@: extra "start-end" ranges that must be writable too
+precheck_flash() {
+    local layout="$1"
+    shift
+    local out ranges
+    ranges="$(layout_ranges "$layout" fd me bios) $*"
+
+    echotitle "Checking flash write protections..."
+    out=$(flashrom_probe)
+    echo "${CYAN}$(strrepeat "-" 80)${CRST}"
+    echo "$out"
+    echo "${CYAN}$(strrepeat "-" 80)${CRST}"
+
+    if ! echo "$out" | grep -q "Found .* flash chip"; then
+        die "flashrom did not detect a flash chip. Did you boot with iomem=relaxed?"
+    fi
+    if echo "$out" | grep -q "Multiple flash chip definitions match"; then
+        die "flashrom detected multiple chips. Put \"-c CHIP_MODEL\" into FLASHROM_ARGS."
+    fi
+    # shellcheck disable=SC2086
+    if ! check_protections "$out" $ranges; then
+        die "Some of the regions that are about to be written are write-protected.
+If you resumed from S3 (suspend), do a full power off and try again.
+If this happens after a cold boot, DO NOT CONTINUE."
+    fi
+    echoinf "No write protection on the regions to be written."
+}
+
+# $1: ROM file
+# $2: layout file
+flash() {
+    local rom="$1"
+    local layout="$2"
+    local m
+
+    [ "$(filesize "$rom")" -eq "$FLASH_SIZE" ] ||
+        die "$rom is not $FLASH_SIZE bytes"
+
+    # Write the flash descriptor last: until it is replaced, the old layout
+    # stays active, so a failure while writing me/bios is recoverable
+    # without an external programmer more often than a broken descriptor.
+    for m in me bios fd; do
+        echotitle "Flashing $m..."
+        if ! sudo "$FLASHROM" $FLASHROM_ARGS \
+            -p internal:laptop=force_I_want_a_brick \
+            -w "$rom" -l "$layout" -i "$m" -N; then
+            echoerr "Flashing $m FAILED."
+            echoerr "DO NOT power off or reboot. Retry the same command; if it keeps"
+            echoerr "failing, flash work/oem/dump.bin back with \"./mmga flash-oem\"."
+            exit 1
+        fi
+    done
 }
 
 # $1: working directory
@@ -124,42 +371,68 @@ patch_ifd() {
     local layout="$2"
     local label="$3"
 
-    if [ ! -f "$WORK_DIR/oem/dump.bin" ]; then
-        echoerr "Original dump \"$WORK_DIR/oem/dump.bin\" doesn't exists"
-        exit 1
-    fi
+    [ -f "$WORK_DIR/oem/dump.bin" ] ||
+        die "Original dump \"$WORK_DIR/oem/dump.bin\" doesn't exist. Run \"./mmga dump\" first."
 
     mkdir_new "$dir"
 
     echotitle "Updating FD layout for $label..."
-    pushd "$WORK_DIR/oem" >/dev/null
-    if [ -f dump.bin.new ]; then
-        rm dump.bin.new
-    fi
-    $IFDTOOL -n "$layout" dump.bin
-    if [ ! -f dump.bin.new ]; then
-        echoerr "dump.bin.new doesn't exists, something's wrong"
-        exit 1
-    fi
-    popd >/dev/null
+    rm -f "$WORK_DIR/oem/dump.bin.new"
+    (cd "$WORK_DIR/oem" && "$IFDTOOL" -n "$layout" dump.bin)
+    [ -f "$WORK_DIR/oem/dump.bin.new" ] ||
+        die "dump.bin.new doesn't exist, something's wrong"
 
     echotitle "Extracting FD modules for $label..."
-    pushd "$dir" >/dev/null
-    mv "$WORK_DIR/oem/dump.bin.new" .
-    $IFDTOOL -x dump.bin.new
-    rm flashregion_1_bios.bin
-    popd >/dev/null
+    mv "$WORK_DIR/oem/dump.bin.new" "$dir/"
+    (cd "$dir" && "$IFDTOOL" -x dump.bin.new && rm -f flashregion_1_bios.bin)
+}
+
+config_write_common() {
+    local file="$1"
+    cat >> "$file" <<EOF
+CONFIG_HAVE_IFD_BIN=y
+CONFIG_HAVE_ME_BIN=y
+CONFIG_UNLOCK_FLASH_REGIONS=y
+# CONFIG_CHECK_ME is not set
+# CONFIG_USE_ME_CLEANER is not set
+CONFIG_BOOTMEDIA_LOCK_NONE=y
+# CONFIG_BOOTMEDIA_SMM_BWP is not set
+EOF
+}
+
+# $1: config file
+# $2: payload
+config_write_payload() {
+    local file="$1"
+    local payload="$2"
+    if [[ "$payload" != "edk2" ]] && [ -f "$WORK_DIR/$payload.elf" ]; then
+        echo "CONFIG_PAYLOAD_ELF=y" >> "$file"
+        echo "CONFIG_PAYLOAD_FILE=\"$WORK_DIR/$payload.elf\"" >> "$file"
+        return
+    fi
+    case "$payload" in
+        grub)    echo "CONFIG_PAYLOAD_GRUB2=y" >> "$file" ;;
+        seabios) echo "CONFIG_PAYLOAD_SEABIOS=y" >> "$file" ;;
+        edk2)
+            echo "CONFIG_PAYLOAD_EDK2=y" >> "$file"
+            echo "CONFIG_EDK2_REPO_MRCHROMEBOX=y" >> "$file"
+            ;;
+    esac
 }
 
 prepare_config_stage1() {
     local file="$WORK_DIR/config"
+    [ -f "$WORK_DIR/stage1/flashregion_2_intel_me.bin" ] ||
+        die "Run \"./mmga prepare-stage1\" first."
     cp "$DIR/config/$MODEL" "$file"
     config_write_common "$file"
-    echo "CONFIG_IFD_BIN_PATH=\"$WORK_DIR/stage1/flashregion_0_flashdescriptor.bin\"" >> "$file"
-    echo "CONFIG_ME_BIN_PATH=\"$WORK_DIR/stage1/flashregion_2_intel_me.bin\"" >> "$file"
-    echo "CONFIG_COREBOOT_ROMSIZE_KB_1024=y" >> "$file"
-    echo "CONFIG_CBFS_SIZE=0xd0000" >> "$file"
-    config_write_payload "$file"
+    cat >> "$file" <<EOF
+CONFIG_IFD_BIN_PATH="$WORK_DIR/stage1/flashregion_0_flashdescriptor.bin"
+CONFIG_ME_BIN_PATH="$WORK_DIR/stage1/flashregion_2_intel_me.bin"
+CONFIG_COREBOOT_ROMSIZE_KB_1024=y
+CONFIG_CBFS_SIZE=0xd0000
+EOF
+    config_write_payload "$file" "$STAGE1_PAYLOAD"
 }
 
 prepare_config_stage2() {
@@ -171,62 +444,46 @@ prepare_config_stage2() {
         echo "CONFIG_IFD_BIN_PATH=\"$WORK_DIR/oem/flashregion_0_flashdescriptor.bin\"" >> "$file"
         echo "CONFIG_ME_BIN_PATH=\"$WORK_DIR/oem/flashregion_2_intel_me.bin\"" >> "$file"
     else
+        [ -f "$WORK_DIR/stage2/flashregion_0_flashdescriptor.bin" ] ||
+            die "Run \"./mmga prepare-stage2\" first."
         echo "CONFIG_IFD_BIN_PATH=\"$WORK_DIR/stage2/flashregion_0_flashdescriptor.bin\"" >> "$file"
         # use neutered ME from stage1
         echo "CONFIG_ME_BIN_PATH=\"$WORK_DIR/stage1/flashregion_2_intel_me.bin\"" >> "$file"
     fi
+    echo "CONFIG_COREBOOT_ROMSIZE_KB_8192=y" >> "$file"
     echo "CONFIG_CBFS_SIZE=0x500000" >> "$file"
-    config_write_payload "$file"
+    config_write_payload "$file" "$PAYLOAD"
 }
 
-config_write_common() {
-    local file="$1"
-    echo "CONFIG_HAVE_IFD_BIN=y" >> "$file"
-    echo "CONFIG_HAVE_ME_BIN=y" >> "$file"
-}
-
-config_write_payload() {
-    local file="$1"
-    if [ -f "$WORK_DIR/$PAYLOAD.elf" ]; then
-        echo "CONFIG_PAYLOAD_ELF=y" >> "$file"
-        echo "CONFIG_PAYLOAD_FILE=\"$WORK_DIR/$PAYLOAD.elf\"" >> "$file"
-    else
-        if [ "$PAYLOAD" == "grub" ]; then
-            echo "CONFIG_PAYLOAD_GRUB2=y" >> "$file"
-        elif [ "$PAYLOAD" == "seabios" ]; then
-            echo "CONFIG_PAYLOAD_SEABIOS=y" >> "$file"
-        fi
-    fi
-}
-
+# $1: payload
 postbuild_cbfs_add() {
-    if [[ "$PAYLOAD" == "grub" ]]; then
+    if [[ "$1" == "grub" ]]; then
         echotitle "Adding grub.cfg..."
-        $CBFSTOOL "$COREBOOT_PATH/build/coreboot.rom" add \
+        "$CBFSTOOL" "$COREBOOT_PATH/build/coreboot.rom" add \
             -t raw -n etc/grub.cfg -f "$(get_grub_cfg)"
     fi
 }
 
-flash() {
-    local rom="$1"
-    local layout="$2"
+# $1: payload
+build_coreboot() {
+    coreboot_check_board
+    validate_toolchain
 
-    fd_modules=(fd me bios)
-    for m in "${fd_modules[@]}"; do
-        echotitle "Flashing $m..."
-        sudo $FLASHROM $FLASHROM_ARGS \
-            -p internal:laptop=force_I_want_a_brick \
-            -w "$rom" -l "$layout" -i $m -N
-    done
+    (
+        cd "$COREBOOT_PATH"
+        make distclean
+        echotitle "Building coreboot..."
+        cp "$WORK_DIR/config" .config
+        make olddefconfig
+        make -j"$(nproc_safe)"
+    )
+    postbuild_cbfs_add "$1"
 }
 
 coreboot_check_board() {
-    pushd "$COREBOOT_PATH" >/dev/null
-    if [ ! -d src/mainboard/apple/$MODEL ]; then
-        echoerr "Tree for $MODEL not found. Forgot to run fetch?"
-        exit 1
+    if [ ! -d "$COREBOOT_PATH/src/mainboard/apple/$MODEL" ]; then
+        die "Tree for $MODEL not found. Forgot to run \"./mmga fetch\"?"
     fi
-    popd >/dev/null
 }
 
 get_grub_cfg() {
@@ -245,31 +502,13 @@ get_stage2_layout() {
     fi
 }
 
-# $1: layout file
-# $2: region name
-get_layout_region() {
-    local layout="$1"
-    local reg="$2"
-    if [ ! -f "$layout" ]; then
-        echoerr "get_layout_region: file $layout doesn't exists"
-        1
-    fi
-    echo 0x$(cat "$layout" | grep $reg | cut -f 1 -d " " | sed 's/:/-0x/')
-}
-
 mkdir_in() {
-    # mkdir if needed
-    if [ ! -d "$1" ]; then
-        mkdir "$1"
-    fi
+    [ -d "$1" ] || mkdir -p "$1"
 }
 
 mkdir_new() {
-    # rm -rf if needed, then mkdir
-    if [ -d "$1" ]; then
-        rm -rf "$1"
-    fi
-    mkdir "$1"
+    rm -rf "$1"
+    mkdir -p "$1"
 }
 
 show_help() {
@@ -292,9 +531,13 @@ ${CBOL}Usage:${CRST}
 ${CBOL}Options:${CRST}
     -h, --help: show this help
 
+${CBOL}setup actions:${CRST}
+             fetch: check out coreboot $COREBOOT_TAG and apply board patches
+       build-utils: build ifdtool, cbfstool and inteltool
+         check-ram: check that the soldered RAM is supported
+
 ${CBOL}stage1 actions:${CRST}
-              dump: dump flash content
-             fetch: fetch board tree from Gerrit if needed
+              dump: dump flash content (read twice and compared)
     prepare-stage1: patch IFD, neutralize and truncate ME
      config-stage1: make coreboot config (for manual use)
       build-stage1: make config and build ROM (for auto use)
@@ -311,13 +554,7 @@ ${CBOL}other actions:${CRST}
 "
 }
 
-if [ "$#" -lt 1 ]; then
-    show_help
-    exit
-fi
-
-mkdir_in "$WORK_DIR"
-
+ACTION=
 while test $# -gt 0; do
     case "$1" in
         -h|--help)
@@ -325,228 +562,258 @@ while test $# -gt 0; do
             exit
             ;;
         -*)
-            echoerr "Unrecognized option $1"
-            shift
+            die "Unrecognized option $1"
             ;;
         *)
+            [ -z "$ACTION" ] || die "Only one action at a time"
             ACTION="$1"
             shift
             ;;
     esac
 done
 
-validate_payload
+if [ -z "$ACTION" ]; then
+    show_help
+    exit
+fi
+
+mkdir_in "$WORK_DIR"
 validate_model
 validate_coreboot_path
 
-VALIDATE=(FLASHROM IFDTOOL CBFSTOOL ME_CLEANER)
-for var in ${VALIDATE[@]}; do
-    validate_executable $var "${!var}"
-done
-
 case "$ACTION" in
+    fetch)
+        command -v git >/dev/null || die "git not found"
+        [ -d "$COREBOOT_PATH/.git" ] || die "$COREBOOT_PATH is not a git checkout"
+        branch="mmga/$MODEL-$COREBOOT_TAG"
+        (
+            cd "$COREBOOT_PATH"
+            if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+                die "coreboot tree has uncommitted changes; commit or stash them first"
+            fi
+            echotitle "Fetching coreboot $COREBOOT_TAG..."
+            git fetch --tags origin
+            git rev-parse -q --verify "refs/tags/$COREBOOT_TAG" >/dev/null ||
+                die "tag $COREBOOT_TAG not found"
+
+            if git rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+                echotitle "Branch $branch already exists, recreating it..."
+                git checkout -q --detach
+                git branch -D "$branch"
+            fi
+            git checkout -q -b "$branch" "$COREBOOT_TAG"
+
+            shopt -s nullglob
+            patches=("$PATCHES_DIR/$MODEL"/*.patch)
+            if [ ${#patches[@]} -gt 0 ]; then
+                echotitle "Applying ${#patches[@]} patch(es) for $MODEL..."
+                if ! git -c user.name=mmga -c user.email=mmga@localhost \
+                    am --3way "${patches[@]}"; then
+                    git am --abort || true
+                    die "patches for $MODEL do not apply to $COREBOOT_TAG"
+                fi
+            fi
+
+            echotitle "Updating submodules..."
+            git submodule update --init --checkout
+        )
+        coreboot_check_board
+        echotitle "Done. coreboot is on branch $branch."
+        ;;
+
+    build-utils)
+        for u in ifdtool cbfstool inteltool; do
+            echotitle "Building $u..."
+            make -C "$COREBOOT_PATH/util/$u" -j"$(nproc_safe)"
+        done
+        ;;
+
+    check-ram)
+        check_machine
+        check_ram || exit 1
+        ;;
+
     dump)
+        check_machine
+        validate_executable FLASHROM "$FLASHROM"
+        validate_executable IFDTOOL "$IFDTOOL"
+        if [ -f "$WORK_DIR/oem/dump.bin" ]; then
+            confirm "$WORK_DIR/oem/dump.bin already exists and will be overwritten. Make sure it isn't your only copy of the OEM firmware." ||
+                { echo "Exiting."; exit; }
+        fi
         mkdir_new "$WORK_DIR/oem"
 
-        echotitle "Dumping flash chip..."
-        sudo $FLASHROM $FLASHROM_ARGS \
+        echotitle "Dumping flash chip (1/2)..."
+        sudo "$FLASHROM" $FLASHROM_ARGS \
             -p internal:laptop=force_I_want_a_brick \
             -r "$WORK_DIR/oem/dump.bin"
+        echotitle "Dumping flash chip (2/2)..."
+        sudo "$FLASHROM" $FLASHROM_ARGS \
+            -p internal:laptop=force_I_want_a_brick \
+            -r "$WORK_DIR/oem/dump2.bin"
+        if ! cmp -s "$WORK_DIR/oem/dump.bin" "$WORK_DIR/oem/dump2.bin"; then
+            die "The two dumps differ, the flash read is unreliable. Do not continue."
+        fi
+        rm "$WORK_DIR/oem/dump2.bin"
+        sudo chown "$(id -u):$(id -g)" "$WORK_DIR/oem/dump.bin"
+        [ "$(filesize "$WORK_DIR/oem/dump.bin")" -eq "$FLASH_SIZE" ] ||
+            die "Dump is not 8 MiB. This flash chip is not supported by mmga."
+        (cd "$WORK_DIR/oem" && sha256sum dump.bin > dump.bin.sha256)
         echoinf "Successfully saved to ${CBOL}$WORK_DIR/oem/dump.bin${CRST}"
 
         echotitle "Dumping layout..."
-        pushd "$WORK_DIR/oem" >/dev/null
-        $IFDTOOL -f "$WORK_DIR/oem/layout.txt" "$WORK_DIR/oem/dump.bin"
-        cat "$WORK_DIR/oem/layout.txt"
-
-        echotitle "Extracting OEM modules..."
-        $IFDTOOL -x dump.bin
-        popd >/dev/null
-        ;;
-
-    fetch)
-        if [ ! -d "$COREBOOT_PATH/src/mainboard/apple/$MODEL" ]; then
-            pushd "$COREBOOT_PATH" >/dev/null
-            branch=$(git rev-parse --abbrev-ref HEAD)
-            if [ -z "$BOARD_REFS[$MODEL]" ]; then
-                echoerr "refs for $MODEL not found"
-                exit 1
-            fi
-            if [[ "$branch" != "master" ]]; then
-                echotitle "Switching to master..."
-                git checkout master
-            fi
-            if [ $(git branch --list $MODEL) ]; then
-                echotitle "Branch $MODEL already exists, trying to delete it..."
-                git branch -d $MODEL
-            fi
-            echotitle "Fetching $MODEL..."
-            git fetch "https://review.coreboot.org/coreboot" ${BOARD_REFS[$MODEL]} && git checkout FETCH_HEAD
-            echotitle "Creating branch $MODEL..."
-            git checkout -b $MODEL
-            if [ ! -d "$COREBOOT_PATH/src/mainboard/apple/$MODEL" ]; then
-                echoerr "Tree for $MODEL still doesn't exists, something's wrong"
-                exit 1
-            fi
-            popd >/dev/null
-            echotitle "Done"
-        else
-            echo "Nothing to fetch, you already have tree for $MODEL."
-        fi
+        (
+            cd "$WORK_DIR/oem"
+            "$IFDTOOL" -f layout.txt dump.bin
+            cat layout.txt
+            echotitle "Extracting OEM modules..."
+            "$IFDTOOL" -x dump.bin
+        )
+        echo
+        echo "${CBOL}Copy $WORK_DIR/oem to an external drive now.${CRST}"
         ;;
 
     prepare-stage1)
+        validate_executable IFDTOOL "$IFDTOOL"
+        validate_executable ME_CLEANER "$ME_CLEANER"
         patch_ifd "$WORK_DIR/stage1" "$DIR/layout-stage1.txt" stage1
 
         echotitle "Neutralizing and truncating ME..."
-        $ME_CLEANER -t -r \
+        "$ME_CLEANER" -t -r \
             -O "$WORK_DIR/stage1/flashregion_2_intel_me.bin" \
             "$WORK_DIR/oem/flashregion_2_intel_me.bin"
 
-        size=$(stat --printf="%s" "$WORK_DIR/stage1/flashregion_2_intel_me.bin")
-        if [ "$size" -gt 131072 ]; then
-            echoerr "Truncated ME is still larger than 128K ($size bytes). This is not OK, do not continue."
-            exit 1
+        size=$(filesize "$WORK_DIR/stage1/flashregion_2_intel_me.bin")
+        if [ "$size" -gt "$STAGE1_ME_MAX" ]; then
+            die "Truncated ME is still larger than 128K ($size bytes). This is not OK, do not continue."
         fi
         ;;
 
     config-stage1)
+        validate_payloads
         prepare_config_stage1
         echoinf "Config saved to ${CBOL}$WORK_DIR/config${CRST}"
         ;;
 
     build-stage1)
+        validate_payloads
+        validate_executable CBFSTOOL "$CBFSTOOL"
         prepare_config_stage1
-        coreboot_check_board
+        build_coreboot "$STAGE1_PAYLOAD"
 
-        pushd "$COREBOOT_PATH" >/dev/null
-        make distclean
-
-        echotitle "Building coreboot..."
-        cp "$WORK_DIR/config" "$COREBOOT_PATH/.config"
-        make olddefconfig
-        make
-        postbuild_cbfs_add
-
-        echotitle "Extracting $PAYLOAD.elf to reuse it in future..."
-        $CBFSTOOL build/coreboot.rom extract -m x86 -n fallback/payload \
-            -f "$WORK_DIR/$PAYLOAD.elf"
-
-        popd >/dev/null
+        echotitle "Extracting $STAGE1_PAYLOAD.elf to reuse it in future..."
+        rm -f "$WORK_DIR/$STAGE1_PAYLOAD.elf"
+        "$CBFSTOOL" "$COREBOOT_PATH/build/coreboot.rom" extract -m x86 \
+            -n fallback/payload -f "$WORK_DIR/$STAGE1_PAYLOAD.elf"
+        cp "$COREBOOT_PATH/build/coreboot.rom" "$WORK_DIR/stage1-coreboot.rom"
         ;;
 
     flash-stage1)
-        if [ -f "$WORK_DIR/stage1.rom" ]; then
-            rm "$WORK_DIR/stage1.rom"
-        fi
-        cp "$COREBOOT_PATH/build/coreboot.rom" "$WORK_DIR/stage1.rom.tmp"
-        dd if=/dev/zero of="$WORK_DIR/7mb.bin" bs=1024 count=7168 2>/dev/null
-        cat "$WORK_DIR/stage1.rom.tmp" "$WORK_DIR/7mb.bin" > "$WORK_DIR/stage1.rom"
-        rm "$WORK_DIR/stage1.rom.tmp"
+        check_machine
+        validate_executable FLASHROM "$FLASHROM"
+        [ -f "$WORK_DIR/stage1-coreboot.rom" ] || die "Run \"./mmga build-stage1\" first."
+        [ "$(filesize "$WORK_DIR/stage1-coreboot.rom")" -eq "$STAGE1_ROM_SIZE" ] ||
+            die "stage1 ROM is not 1 MiB, refusing to flash it"
 
-        fd_region=$(get_layout_region "$WORK_DIR/oem/layout.txt" fd)
-        me_region=$(get_layout_region "$WORK_DIR/oem/layout.txt" me)
+        echotitle "Checking RAM configuration..."
+        check_ram || die "Refusing to flash: unsupported RAM configuration."
+
+        # Pad the 1 MiB image to the full chip size. Only fd, me and bios
+        # (all within the first 1 MiB) are actually written.
+        rm -f "$WORK_DIR/stage1.rom"
+        cp "$WORK_DIR/stage1-coreboot.rom" "$WORK_DIR/stage1.rom"
+        truncate -s "$FLASH_SIZE" "$WORK_DIR/stage1.rom"
+
+        # The stage1 regions are written while the OEM descriptor is still
+        # active, so the OEM fd and me regions must be writable as well.
+        # shellcheck disable=SC2046
+        precheck_flash "$DIR/layout-stage1.txt" \
+            $(layout_ranges "$WORK_DIR/oem/layout.txt" fd me)
 
         echo
-        echo "${CBOL}IMPORTANT!${CRST}"
-        echo "Let's check read-only regions again. I will now launch ${CBOL}flashrom -p internal${CRST}:"
-        echo
-        echo "${CYAN}$(strrepeat "-" 80)${CRST}"
-        sudo $FLASHROM $FLASHROM_ARGS -p internal:laptop=force_I_want_a_brick
-        echo "${CYAN}$(strrepeat "-" 80)${CRST}"
-        echo
-        echo "1: FD. If you see that ${CBOL}$fd_region${CRST} region is read-only, DO NOT CONTINUE!"
-        echo
-        echo "    a) If you resumed from S3, reboot and try again."
-        echo "    b) If the $fd_region region is read-only after cold boot, inform"
-        echo "       the developer and DO NOT CONTINUE."
-        echo ""
-        echo "2: ME. If you see that ${CBOL}$me_region${CRST} region is read-only, DO NOT CONTINUE!"
-        echo
-        echo -n "If none of the above is the case, type uppercase yes to flash coreboot: "
-
-        read ans
-        if [[ "$ans" != "YES" ]]; then
-            echo "Exiting."
-            exit
-        fi
+        confirm "About to flash stage1 coreboot." || { echo "Exiting."; exit; }
 
         flash "$WORK_DIR/stage1.rom" "$DIR/layout-stage1.txt"
         echotitle "Done."
 
         echo
         echo "If you see three ${CBOL}Verifying flash... VERIFIED.${CRST} lines above, then you're lucky."
-        echo "Now, shutdown the laptop (DO NOT REBOOT, shut it down), wait a few seconds"
+        echo "Now, shut down the laptop (DO NOT REBOOT, shut it down), wait a few seconds"
         echo "and turn it on. Then, continue to stage2."
         echo
-        echo "If you see any errors, DO NOT SHUTDOWN your laptop and DO NOT REBOOT!"
-        echo "Instead, contact the developer(s) and let them help you recover."
+        echo "If you see any errors, DO NOT SHUT DOWN your laptop and DO NOT REBOOT!"
+        echo "Instead, ask for help and recover before powering off."
         ;;
 
     prepare-stage2)
-        if [[ "$STAGE2_USE_FULL_ME" == "0" ]]; then
-            patch_ifd "$WORK_DIR/stage2" "$DIR/layout-stage2.txt" stage2
-        else
+        if [[ "$STAGE2_USE_FULL_ME" == "1" ]]; then
             echo "Nothing to prepare. Continue to config-stage2 or build-stage2."
+        else
+            validate_executable IFDTOOL "$IFDTOOL"
+            patch_ifd "$WORK_DIR/stage2" "$DIR/layout-stage2.txt" stage2
         fi
         ;;
 
     config-stage2)
+        validate_payloads
         prepare_config_stage2
         echoinf "Config saved to ${CBOL}$WORK_DIR/config${CRST}"
         ;;
 
     build-stage2)
+        validate_payloads
+        validate_executable CBFSTOOL "$CBFSTOOL"
         prepare_config_stage2
-        coreboot_check_board
-
-        pushd "$COREBOOT_PATH" >/dev/null
-        make distclean
-
-        echotitle "Building coreboot..."
-        cp "$WORK_DIR/config" "$COREBOOT_PATH/.config"
-        make olddefconfig
-        make
-        postbuild_cbfs_add
-
-        popd >/dev/null
+        build_coreboot "$PAYLOAD"
+        cp "$COREBOOT_PATH/build/coreboot.rom" "$WORK_DIR/stage2.rom"
         ;;
 
     flash-stage2)
-        flash "$COREBOOT_PATH/build/coreboot.rom" $(get_stage2_layout)
+        check_machine
+        validate_executable FLASHROM "$FLASHROM"
+        [ -f "$WORK_DIR/stage2.rom" ] || die "Run \"./mmga build-stage2\" first."
+        if ! grep -qi coreboot /sys/class/dmi/id/bios_vendor 2>/dev/null; then
+            echowarn "It doesn't look like this machine booted stage1 coreboot."
+            confirm "Continue anyway?" || { echo "Exiting."; exit; }
+        fi
+
+        echotitle "Checking RAM configuration..."
+        check_ram || die "Refusing to flash: unsupported RAM configuration."
+
+        precheck_flash "$(get_stage2_layout)"
+        confirm "About to flash stage2 coreboot." || { echo "Exiting."; exit; }
+
+        flash "$WORK_DIR/stage2.rom" "$(get_stage2_layout)"
         echotitle "Done."
 
         echo
         echo "Congratulations!"
         echo
-        echo "Now, shutdown the laptop again (again, DO NOT REBOOT, shut down), wait a few seconds,"
+        echo "Now, shut down the laptop again (again, DO NOT REBOOT, shut down), wait a few seconds,"
         echo "power it up and enjoy coreboot."
         ;;
 
     flash-oem)
-        if [ ! -f "$WORK_DIR/oem/dump.bin" ]; then
-            echoerr "OEM dump $WORK_DIR/oem/dump.bin not found"
-            exit 1
+        check_machine
+        validate_executable FLASHROM "$FLASHROM"
+        [ -f "$WORK_DIR/oem/dump.bin" ] || die "OEM dump $WORK_DIR/oem/dump.bin not found"
+        if [ -f "$WORK_DIR/oem/dump.bin.sha256" ]; then
+            (cd "$WORK_DIR/oem" && sha256sum -c dump.bin.sha256) ||
+                die "OEM dump checksum mismatch, refusing to flash it"
         fi
 
-        echo -n "Type uppercase yes to flash OEM firmware: "
-
-        read ans
-        if [[ "$ans" != "YES" ]]; then
-            echo "Exiting."
-            exit
-        fi
+        precheck_flash "$WORK_DIR/oem/layout.txt"
+        confirm "About to flash OEM firmware back." || { echo "Exiting."; exit; }
 
         flash "$WORK_DIR/oem/dump.bin" "$WORK_DIR/oem/layout.txt"
         echotitle "Done."
 
         echo
-        echo "Now, shutdown the laptop (DO NOT REBOOT, shut down), wait a few seconds,"
+        echo "Now, shut down the laptop (DO NOT REBOOT, shut down), wait a few seconds,"
         echo "then power it up again."
         ;;
 
     *)
-        echoerr "Unrecognized action $ACTION"
-        exit 1
+        die "Unrecognized action $ACTION"
         ;;
 esac
