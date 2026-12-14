@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Mock of the disk tools "mmga setup-usb" and "install" use: lsblk, findmnt,
+wipefs, sfdisk, udevadm, mkfs.ext4, udisksctl, mount and umount.
+
+MOCK_DISKS: disks, ";"-separated, each "name tran size model fstype mountpoint"
+            ("-" for none), e.g. "/dev/sda sata 120G APPLE_SSD ext4 /;..."
+MOCK_LIVE_SRC: what findmnt reports for /run/live/medium
+MOCK_MEDIA: where udisksctl mounts
+MOCK_DISK_LOG: every destructive call is logged here
+"""
+import os, sys
+
+tool = os.path.basename(sys.argv[0])
+args = sys.argv[1:]
+disks = [d.split() for d in os.environ.get("MOCK_DISKS", "").split(";") if d.strip()]
+
+
+def log():
+    with open(os.environ.get("MOCK_DISK_LOG", "/dev/null"), "a") as f:
+        f.write(" ".join([tool] + args) + "\n")
+
+
+def disk(name):
+    for d in disks:
+        if name == d[0] or (name.startswith(d[0]) and name[len(d[0]):].isdigit()):
+            return d
+    return None
+
+
+if tool == "lsblk":
+    opts = " ".join(a for a in args if a.startswith("-"))
+    cols = next((a for a in args if a.isupper() or "," in a), "")
+    dev = next((a for a in args if a.startswith("/dev/")), None)
+    if "PKNAME" in cols:
+        d = disk(dev or "")
+        if d:
+            print(os.path.basename(d[0]))
+    elif cols == "NAME,TRAN,SIZE,MODEL":
+        for d in disks:
+            print(d[0], d[1], d[2], d[3])
+    elif cols == "TRAN":
+        for d in disks:
+            print(d[1])
+    elif cols == "FSTYPE":
+        d = disk(dev or "")
+        if d and d[4] != "-":
+            print(d[4])
+    elif cols == "MOUNTPOINT":
+        d = disk(dev or "")
+        print("" if not d or d[5] == "-" else d[5])
+    elif cols == "NAME":
+        print(dev)
+        print(dev + "1")
+    else:
+        sys.exit("mock lsblk: unsupported: %s" % args)
+elif tool == "findmnt":
+    if "/run/live/medium" in args and os.environ.get("MOCK_LIVE_SRC"):
+        print(os.environ["MOCK_LIVE_SRC"])
+        sys.exit(0)
+    sys.exit(1)
+elif tool == "udisksctl":
+    log()
+    if args[:1] == ["mount"]:
+        part = args[args.index("-b") + 1]
+        mnt = os.path.join(os.environ["MOCK_MEDIA"], "MMGA")
+        os.makedirs(mnt, exist_ok=True)
+        print("Mounted %s at %s" % (part, mnt))
+elif tool == "sfdisk":
+    log()
+    sys.stdin.read()
+else:
+    # wipefs, udevadm, mkfs.ext4, mount, umount
+    log()

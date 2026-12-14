@@ -11,14 +11,28 @@
 #
 # COREBOOT_PATH must be a git clone of coreboot with "origin" pointing to
 # coreboot; "./mmga fetch" is run on it.
+#
+# Kit mode: MMGA_E2E_KIT=/path/to/kit tests/run-e2e.sh ... tests a prebuilt
+# release kit (tests/make-kit.sh) instead: nothing is built. With
+# MMGA_E2E_REFERENCE=/path/to/work of a normal run, the assembled ROMs are
+# compared with the ones coreboot built.
 
 set -eo pipefail
 
 TESTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MMGA_DIR="$(dirname "$TESTS")"
+KIT="${MMGA_E2E_KIT:-}"
+MMGA_DIR="${KIT:-$(dirname "$TESTS")}"
 PAYLOAD="${1:-grub}"
 STAGE1_PAYLOAD="${2:-grub}"
-: "${COREBOOT_PATH:?set COREBOOT_PATH}"
+if [ -n "$KIT" ]; then
+    COREBOOT_PATH=
+    IFDTOOL="$KIT/tools/ifdtool"
+    CBFSTOOL="$KIT/tools/cbfstool"
+else
+    : "${COREBOOT_PATH:?set COREBOOT_PATH}"
+    IFDTOOL="$COREBOOT_PATH/util/ifdtool/ifdtool"
+    CBFSTOOL="$COREBOOT_PATH/util/cbfstool/cbfstool"
+fi
 T="${MMGA_TEST_DIR:-$(mktemp -d)}"
 mkdir -p "$T"
 
@@ -51,8 +65,8 @@ COREBOOT_TAG=$(. "$MMGA_DIR/config.inc"; echo "$COREBOOT_TAG")
 FLASHROM=$TESTS/mock/flashrom
 FLASHROM_ARGS=
 STAGE2_USE_FULL_ME=${STAGE2_USE_FULL_ME:-0}
-IFDTOOL=$COREBOOT_PATH/util/ifdtool/ifdtool
-CBFSTOOL=$COREBOOT_PATH/util/cbfstool/cbfstool
+IFDTOOL=$IFDTOOL
+CBFSTOOL=$CBFSTOOL
 INTELTOOL=$TESTS/mock/inteltool
 ME_CLEANER=$TESTS/mock/me_cleaner.py
 CFG
@@ -71,6 +85,7 @@ set_machine() { # product bios_vendor ac_online [battery% [resumes [lockdown]]]
     echo "$2" > "$MMGA_TEST_ROOT/sys/class/dmi/id/bios_vendor"
     echo "$3" > "$MMGA_TEST_ROOT/sys/class/power_supply/ADP1/online"
     echo "BOOT_IMAGE=/vmlinuz root=/dev/sda2 ro iomem=relaxed" > "$MMGA_TEST_ROOT/proc/cmdline"
+    echo "MemTotal:        3916276 kB" > "$MMGA_TEST_ROOT/proc/meminfo"
 }
 
 # RAMCFG -> GP_LVL3 (GPIO71 = bit 0 ... GPIO68 = bit 3), with unrelated
@@ -132,6 +147,7 @@ used_regions() {
     done < "$1" | sort
 }
 
+filesize() { wc -c < "$1" | tr -d " "; }
 byte_at() { od -An -tx1 -j "$2" -N1 "$1" | tr -d ' \n'; }
 
 python3 "$TESTS/mkfakeoem.py" "$T/oem.bin"
@@ -144,16 +160,27 @@ protect_apple_cold
 
 # ------------------------------------------------------------- fetching ----
 
-section "fetch and build utilities"
-expect_ok "mmga fetch" mmga fetch
-expect_ok "mmga build-utils" mmga build-utils
-[[ "$(git -C "$COREBOOT_PATH" rev-parse --abbrev-ref HEAD)" == "mmga/macbookair5_2-$COREBOOT_TAG" ]] &&
-    pass "coreboot is on the mmga branch" || fail "coreboot branch"
-for f in "$MMGA_DIR"/patches/macbookair5_2/*.patch; do
-    subj=$(sed -n 's/^Subject: \[PATCH[^]]*\] //p' "$f" | head -1)
-    git -C "$COREBOOT_PATH" log --format=%s "$COREBOOT_TAG"..HEAD | grep -qF "$subj" &&
-        pass "patch applied: $subj" || fail "patch not applied: $subj"
-done
+if [ -n "$KIT" ]; then
+    section "prebuilt kit"
+    (cd "$KIT" && sha256sum --quiet -c prebuilt/SHA256SUMS) && pass "kit checksums" || fatal "kit checksums"
+    for img in "$KIT"/prebuilt/*.rom; do
+        [[ "$(head -c $((0x21000)) "$img" | tr -d '\377' | wc -c)" == "0" ]] &&
+            pass "$(basename "$img"): no descriptor or ME data in the prebuilt image" ||
+            fail "$(basename "$img") contains data below the bios region"
+    done
+    expect_fail "fetch isn't available in the kit" mmga fetch
+else
+    section "fetch and build utilities"
+    expect_ok "mmga fetch" mmga fetch
+    expect_ok "mmga build-utils" mmga build-utils
+    [[ "$(git -C "$COREBOOT_PATH" rev-parse --abbrev-ref HEAD)" == "mmga/macbookair5_2-$COREBOOT_TAG" ]] &&
+        pass "coreboot is on the mmga branch" || fail "coreboot branch"
+    for f in "$MMGA_DIR"/patches/macbookair5_2/*.patch; do
+        subj=$(sed -n 's/^Subject: \[PATCH[^]]*\] //p' "$f" | head -1)
+        git -C "$COREBOOT_PATH" log --format=%s "$COREBOOT_TAG"..HEAD | grep -qF "$subj" &&
+            pass "patch applied: $subj" || fail "patch not applied: $subj"
+    done
+fi
 
 # ---------------------------------------------------------- environment ----
 
@@ -202,8 +229,10 @@ mmga status > "$T/out.txt" 2>&1 && grep -q "Next step:.*prepare-stage1" "$T/out.
 
 section "build stage 1 and stage 2"
 expect_fail "build-stage1 before prepare-stage1" mmga build-stage1
-MMGA_WORK_DIR="$T/work dir" expect_fail "config-stage1 refuses a work directory with a space" mmga config-stage1
-rm -rf "$T/work dir"
+if [ -z "$KIT" ]; then
+    MMGA_WORK_DIR="$T/work dir" expect_fail "config-stage1 refuses a work directory with a space" mmga config-stage1
+    rm -rf "$T/work dir"
+fi
 expect_ok "prepare-stage1" mmga prepare-stage1
 expect_ok "build-stage1" mmga build-stage1
 # A VBT saved from the Apple firmware must end up in stage 2.
@@ -216,13 +245,39 @@ if [[ "$PAYLOAD" == "edk2" ]]; then
 fi
 expect_ok "build-stage2" mmga build-stage2
 "$CBFSTOOL" "$MMGA_WORK_DIR/stage2.rom" print | tee "$T/stage2-cbfs.txt"
-stamp="$(git -C "$COREBOOT_PATH" rev-parse --absolute-git-dir)/mmga-fetch"
-mv "$stamp" "$stamp.bak"
-cp "$MMGA_WORK_DIR/stage2.rom" "$T/stage2.rom.before"
-expect_fail "build-stage2 refuses a tree fetched by another mmga version" mmga build-stage2
-cmp -s "$T/stage2.rom.before" "$MMGA_WORK_DIR/stage2.rom" && pass "the refused build kept stage2.rom" ||
-    fail "the refused build removed stage2.rom"
-mv "$stamp.bak" "$stamp"
+if [ -z "$KIT" ]; then
+    stamp="$(git -C "$COREBOOT_PATH" rev-parse --absolute-git-dir)/mmga-fetch"
+    mv "$stamp" "$stamp.bak"
+    cp "$MMGA_WORK_DIR/stage2.rom" "$T/stage2.rom.before"
+    expect_fail "build-stage2 refuses a tree fetched by another mmga version" mmga build-stage2
+    cmp -s "$T/stage2.rom.before" "$MMGA_WORK_DIR/stage2.rom" && pass "the refused build kept stage2.rom" ||
+        fail "the refused build removed stage2.rom"
+    mv "$stamp.bak" "$stamp"
+else
+    # A damaged kit must be refused.
+    img="$KIT/prebuilt/stage2-$PAYLOAD.rom"
+    cp "$img" "$T/img.bak"
+    printf '\x00' | dd of="$img" bs=1 seek=$((0x400000)) conv=notrunc 2>/dev/null
+    expect_fail "build-stage2 refuses a damaged prebuilt image" mmga build-stage2
+    cp "$T/img.bak" "$img"
+    expect_ok "build-stage2 again" mmga build-stage2
+fi
+
+# The assembled ROMs must be what coreboot's build makes: same descriptor and
+# ME bytes, same CBFS files.
+cbfs_files() {
+    "$CBFSTOOL" "$1" print -r COREBOOT | awk 'NR > 2 && $1 != "(empty)" && $1 != "vbt.bin" { print $1, $3, $4 }' | sort
+}
+if [ -n "${MMGA_E2E_REFERENCE:-}" ]; then
+    for r in stage1-coreboot.rom stage2.rom; do
+        cmp -s -n $((0x21000)) "$MMGA_WORK_DIR/$r" "$MMGA_E2E_REFERENCE/$r" &&
+            pass "$r: descriptor and ME as in the source build" || fail "$r: descriptor/ME differ from the source build"
+        [[ "$(filesize "$MMGA_WORK_DIR/$r")" == "$(filesize "$MMGA_E2E_REFERENCE/$r")" ]] &&
+            pass "$r: same size as the source build" || fail "$r: size differs"
+        diff <(cbfs_files "$MMGA_WORK_DIR/$r") <(cbfs_files "$MMGA_E2E_REFERENCE/$r") > "$T/out.txt" &&
+            pass "$r: same CBFS files as the source build" || { cat "$T/out.txt"; fail "$r: CBFS files differ"; }
+    done
+fi
 "$CBFSTOOL" "$MMGA_WORK_DIR/stage1-coreboot.rom" print | tee "$T/stage1-cbfs.txt"
 
 # ------------------------------------------------------- stage1 refusals ---
@@ -381,10 +436,11 @@ for c in CONFIG_BOARD_APPLE_MACBOOKAIR5_2=y CONFIG_USE_NATIVE_RAMINIT=y CONFIG_U
 done
 if [[ "$PAYLOAD" == "edk2" ]]; then
     for c in CONFIG_GENERIC_LINEAR_FRAMEBUFFER=y CONFIG_SMMSTORE=y CONFIG_EDK2_SECURE_BOOT_SUPPORT=y \
-             CONFIG_DRIVERS_OPTION_CFR=y CONFIG_USE_UEFI_VARIABLE_STORE=y CONFIG_IGD_DEFAULT_UMA_SIZE_64MB=y \
-             "CONFIG_EDK2_BOOTSPLASH_FILE=\"$MMGA_DIR/logo/bootsplash.bmp\""; do
+             CONFIG_DRIVERS_OPTION_CFR=y CONFIG_USE_UEFI_VARIABLE_STORE=y CONFIG_IGD_DEFAULT_UMA_SIZE_64MB=y; do
         grep -qxF "$c" "$T/config" && pass "final ROM: $c" || fail "final ROM lacks $c"
     done
+    grep -qx 'CONFIG_EDK2_BOOTSPLASH_FILE=".*/logo/bootsplash.bmp"' "$T/config" &&
+        pass "final ROM: mmga's boot logo" || fail "final ROM: boot logo"
     grep -q "^CONFIG_EDK2_SECURE_BOOT_DEFAULT_ENABLE=y" "$T/config" &&
         fail "Secure Boot enabled by default" || pass "final ROM: Secure Boot off until enabled in setup"
 fi
@@ -403,6 +459,74 @@ expect_ok "flash-stage2 again" mmga_yes flash-stage2
 section "flash-oem"
 expect_ok "flash-oem" mmga_yes flash-oem
 cmp -s "$MOCK_CHIP" "$T/oem.bin" && pass "chip restored to the OEM firmware" || fail "OEM restore"
+
+# -------------------------------------------------------------- no battery --
+
+section "no battery"
+set_machine "MacBookAir5,2" "Apple Inc." 1
+protect_apple_cold
+rm -rf "$MMGA_TEST_ROOT/sys/class/power_supply/BAT0"
+expect_fail "flash-stage1 refuses without a battery" mmga_yes flash-stage1
+grep -q "No battery found" "$T/out.txt" && pass "it explains the no-battery risk" || fail "no-battery message"
+set_machine "MacBookAir5,2" "Apple Inc." 1
+
+# --------------------------------------------------------------- setup-usb --
+
+section "setup-usb"
+export MOCK_DISKS="/dev/sda sata 120G APPLE_SSD hfsplus -;/dev/sdb usb 4G Live_USB iso9660 /run/live/medium;/dev/sdc usb 16G SanDisk vfat /media/user/STICK"
+export MOCK_LIVE_SRC=/dev/sdb1 MOCK_MEDIA="$T/media" MOCK_DISK_LOG="$T/disk.log"
+: > "$MOCK_DISK_LOG"
+echo | mmga setup-usb > "$T/out.txt" 2>&1 && grep -q "sdc  16G" "$T/out.txt" &&
+    ! grep -qE "^  sd[ab] " "$T/out.txt" && pass "setup-usb offers only the spare USB drive" ||
+    { cat "$T/out.txt"; fail "setup-usb drive list"; }
+echo sdb | mmga setup-usb > "$T/out.txt" 2>&1 && fail "setup-usb accepted the live USB" ||
+    pass "setup-usb refuses the live USB"
+echo sda | mmga setup-usb > "$T/out.txt" 2>&1 && fail "setup-usb accepted the internal SSD" ||
+    pass "setup-usb refuses the internal SSD"
+[ ! -s "$MOCK_DISK_LOG" ] && pass "nothing was formatted so far" || { cat "$MOCK_DISK_LOG"; fail "disk touched"; }
+echo sdc | mmga setup-usb > "$T/out.txt" 2>&1 && pass "setup-usb formats the chosen drive" ||
+    { cat "$T/out.txt"; fail "setup-usb"; }
+grep -q "^wipefs -a -q /dev/sdc$" "$MOCK_DISK_LOG" && grep -q "^mkfs.ext4 -q -F -L MMGA /dev/sdc1$" "$MOCK_DISK_LOG" &&
+    ! grep -q "/dev/sd[ab]" "$MOCK_DISK_LOG" && pass "only /dev/sdc was formatted" ||
+    { cat "$MOCK_DISK_LOG"; fail "formatting calls"; }
+[ -x "$T/media/MMGA/mmga/mmga" ] && cmp -s "$T/media/MMGA/mmga/mmga" "$MMGA_DIR/mmga" &&
+    pass "mmga copied to the drive" || fail "mmga not copied"
+
+# ---------------------------------------------------------- guided install --
+
+if [ -n "$KIT" ]; then
+    section "guided install"
+    cp "$T/oem.bin" "$MOCK_CHIP"
+    set_machine "MacBookAir5,2" "Apple Inc." 1
+    protect_apple_cold
+    export MMGA_WORK_DIR="$T/work-install"
+    rm -rf "$MMGA_WORK_DIR" "$(dirname "$MMGA_DIR")/mmga-backups"
+    printf 'YES\n' | mmga install > "$T/out.txt" 2>&1 && pass "install: everything up to stage 1" ||
+        { cat "$T/out.txt"; fatal "install before stage 1"; }
+    same_range "install flashed stage 1" "$MMGA_WORK_DIR/stage1.rom" 0 $((0x100000))
+    grep -q "Shut down (don't reboot" "$T/out.txt" && pass "install explains the power cycle" || fail "power-cycle help"
+    expect_fail "install refuses until the power cycle" mmga install
+    set_machine "MacBookAir5,2" "coreboot" 1
+    protect_none
+    printf 'y\nYES\n' | mmga install > "$T/out.txt" 2>&1 && pass "install: checks and stage 2" ||
+        { cat "$T/out.txt"; fail "install after stage 1"; }
+    cmp -s "$MOCK_CHIP" "$MMGA_WORK_DIR/stage2.rom" && pass "install flashed stage 2" || fail "stage 2 via install"
+    [ -f "$MMGA_WORK_DIR/coreboot-info/meminfo.txt" ] && pass "install saved hardware info under coreboot" ||
+        fail "coreboot-info"
+    mmga install > "$T/out.txt" 2>&1 && grep -q "Stage 2 is flashed" "$T/out.txt" &&
+        pass "install says it's done" || fail "install after stage 2"
+
+    cp "$T/oem.bin" "$MOCK_CHIP"
+    set_machine "MacBookAir5,2" "Apple Inc." 1
+    protect_apple_cold
+    rm -rf "$MMGA_TEST_ROOT/sys/class/power_supply/BAT0"
+    export MMGA_WORK_DIR="$T/work-install2"
+    rm -rf "$MMGA_WORK_DIR"
+    printf 'no\n' | mmga install > "$T/out.txt" 2>&1 && fail "install went on without a battery" ||
+        pass "install stops without a battery unless the risk is accepted"
+    cmp -s "$MOCK_CHIP" "$T/oem.bin" && pass "chip untouched" || fail "chip modified"
+    set_machine "MacBookAir5,2" "Apple Inc." 1
+fi
 
 summary
 [ "$FAIL" -eq 0 ]

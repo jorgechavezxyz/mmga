@@ -33,7 +33,32 @@ mkdir -p "$WORK_DIR"
 WORK_DIR="$(cd "$WORK_DIR" && pwd)"
 PATCHES_DIR="$DIR/patches"
 # Boot logo of the edk2 payload. config.inc may override it.
-BOOTSPLASH="${BOOTSPLASH-$DIR/logo/bootsplash.bmp}"
+BOOTSPLASH_DEFAULT="$DIR/logo/bootsplash.bmp"
+BOOTSPLASH="${BOOTSPLASH-$BOOTSPLASH_DEFAULT}"
+
+# Prebuilt mode: a release kit ships the coreboot images and the tools, so
+# nothing is compiled on the MacBook. Used when COREBOOT_PATH is empty and
+# prebuilt/ exists.
+KIT=0
+if [ -z "$COREBOOT_PATH" ] && [ -f "$DIR/prebuilt/SHA256SUMS" ]; then
+    KIT=1
+    [ -x "$IFDTOOL" ] || IFDTOOL="$DIR/tools/ifdtool"
+    [ -x "$CBFSTOOL" ] || CBFSTOOL="$DIR/tools/cbfstool"
+    [ -x "$INTELTOOL" ] || INTELTOOL="$DIR/tools/inteltool"
+    [ -f "$ME_CLEANER" ] || ME_CLEANER="$DIR/tools/me_cleaner.py"
+fi
+
+# flashrom: the one config.inc names, else the distribution's (Debian puts
+# it in /usr/sbin, which isn't in a normal user's PATH).
+if [ ! -x "$FLASHROM" ]; then
+    for f in "$(command -v flashrom 2>/dev/null || true)" /usr/sbin/flashrom \
+             /usr/local/sbin/flashrom /usr/local/bin/flashrom; do
+        if [ -n "$f" ] && [ -x "$f" ]; then
+            FLASHROM="$f"
+            break
+        fi
+    done
+fi
 
 # Prefix for /sys and /proc, only used by the test suite.
 SYSROOT="${MMGA_TEST_ROOT:-}"
@@ -175,6 +200,13 @@ validate_payloads() {
     if [[ "$PAYLOAD" == "edk2" ]] && [ -n "$BOOTSPLASH" ]; then
         check_bootsplash "$BOOTSPLASH"
     fi
+    if [[ "$KIT" == "1" && "$PAYLOAD" == "edk2" && "$BOOTSPLASH" != "$BOOTSPLASH_DEFAULT" ]]; then
+        die "BOOTSPLASH: the prebuilt edk2 image has the default logo built in. To use
+another one, build from source (set COREBOOT_PATH, see the README)."
+    fi
+    if [[ "$KIT" == "1" && "$STAGE2_USE_FULL_ME" == "1" ]]; then
+        die "STAGE2_USE_FULL_ME=1 has no prebuilt image. Build from source (set COREBOOT_PATH)."
+    fi
 }
 
 # edk2 shows only uncompressed 24-bit BMPs; anything else fails silently
@@ -196,6 +228,12 @@ validate_executable() {
     local var="$1"
     local path="$2"
     if [ ! -x "$path" ]; then
+        if [[ "$var" == "FLASHROM" ]]; then
+            die "flashrom not found. Run \"./mmga deps\" (or: sudo apt install flashrom)."
+        fi
+        if [[ "$var" != "FLASHROM" && "$KIT" == "1" ]]; then
+            die "$var: \"$path\" not found. The prebuilt kit is incomplete; download it again."
+        fi
         if [[ "$path" == "$COREBOOT_PATH"/util/* ]]; then
             die "$var: \"$path\" not found. Run \"./mmga build-utils\" first."
         fi
@@ -215,6 +253,7 @@ check_build_paths() {
 }
 
 validate_coreboot_path() {
+    [[ "$KIT" == "1" ]] && return 0
     if [ -z "$COREBOOT_PATH" ]; then
         die "COREBOOT_PATH is not set in config.inc."
     elif [ ! -d "$COREBOOT_PATH" ]; then
@@ -238,6 +277,7 @@ validate_toolchain() {
 # The coreboot tree must be the one "./mmga fetch" prepared, otherwise the
 # ROM could be built from unpatched or different sources.
 validate_coreboot_tree() {
+    [[ "$KIT" == "1" ]] && return 0
     local expected="mmga/$MODEL-$COREBOOT_TAG"
     local actual
     actual=$(git -C "$COREBOOT_PATH" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
@@ -315,9 +355,11 @@ lockdown (e.g. with Secure Boot off) and try again."
         fi
 
         # In case the charger gets unplugged during the write.
-        local bat cap
+        local bat cap nbat=0
         for bat in "$SYSROOT"/sys/class/power_supply/*; do
             [[ "$(cat "$bat/type" 2>/dev/null)" == "Battery" ]] || continue
+            [[ "$(cat "$bat/present" 2>/dev/null || echo 1)" == "0" ]] && continue
+            nbat=$((nbat + 1))
             cap=$(cat "$bat/capacity" 2>/dev/null || echo "")
             [[ "$cap" =~ ^[0-9]+$ ]] || continue
             if (( cap < 30 )); then
@@ -329,6 +371,17 @@ in case the charger gets disconnected."
                 fi
             fi
         done
+        if (( nbat == 0 )); then
+            if [[ "${MMGA_ALLOW_NO_BATTERY:-0}" == "1" ]]; then
+                echowarn "no battery: don't touch the charger or its cable until flashing is done"
+            else
+                die "No battery found. If the charger is disconnected, even for a moment,
+while the chip is written (1-2 minutes), the laptop won't start again and
+only an external programmer can fix it. If you accept that, secure the
+charger cable (tape it down), then run \"./mmga install\", which asks for
+confirmation, or set MMGA_ALLOW_NO_BATTERY=1."
+            fi
+        fi
     fi
 }
 
@@ -980,10 +1033,11 @@ get_vbt() {
 }
 
 # $1: payload
+# $1: payload; $2: ROM
 postbuild_cbfs_add() {
     if [[ "$1" == "grub" ]]; then
         echotitle "Adding grub.cfg..."
-        "$CBFSTOOL" "$COREBOOT_PATH/build/coreboot.rom" add \
+        "$CBFSTOOL" "$2" add \
             -t raw -n etc/grub.cfg -f "$(get_grub_cfg)"
     fi
 }
@@ -1026,7 +1080,90 @@ build_coreboot() {
     )
     # "make distclean" also removed the utilities built in util/.
     build_utils
-    postbuild_cbfs_add "$1"
+    postbuild_cbfs_add "$1" "$COREBOOT_PATH/build/coreboot.rom"
+}
+
+# --------------------------------------------------------- prebuilt kit ---
+
+verify_kit() {
+    (cd "$DIR" && sha256sum --quiet -c prebuilt/SHA256SUMS) ||
+        die "The prebuilt kit is damaged (checksum mismatch). Download it again."
+}
+
+# Prints the value of a Kconfig symbol in a ROM's embedded config, unquoted.
+# $1: ROM; $2: symbol
+rom_config_value() {
+    local tmp
+    tmp=$(mktemp)
+    "$CBFSTOOL" "$1" extract -r COREBOOT -n config -f "$tmp" >/dev/null 2>&1 || true
+    sed -n "s/^$2=//p" "$tmp" | tr -d '"'
+    rm -f "$tmp"
+}
+
+# Hex start of the bios region in a layout file.
+bios_base() {
+    awk '$2 == "bios" { split($1, a, ":"); print a[1] }' "$1"
+}
+
+# Makes a ROM from a prebuilt image the same way coreboot's build does
+# (southbridge/intel/common/firmware): the descriptor goes in with dd, the
+# ME with "ifdtool -i", then "ifdtool -u" unlocks the regions. The prebuilt
+# image has 0xff below the bios region, like coreboot.pre.
+# $1: output; $2: stage1|stage2; $3: payload; $4: descriptor; $5: ME
+assemble_rom() {
+    local out="$1" stage="$2" payload="$3" fd="$4" me="$5"
+    local src="$DIR/prebuilt/$stage-$payload.rom"
+    if [ ! -f "$src" ]; then
+        die "This kit has no prebuilt $stage image for the \"$payload\" payload.
+Available: $(cd "$DIR/prebuilt" && ls -- *.rom | sed 's/\.rom$//' | tr '\n' ' ')"
+    fi
+    [ -f "$fd" ] && [ -f "$me" ] || die "Run \"./mmga prepare-$stage\" first."
+    verify_kit
+
+    echotitle "Adding your descriptor and ME to the prebuilt $stage image ($payload)..."
+    local tmp="$out.tmp"
+    rm -f "$tmp" "$tmp.2"
+    cp "$src" "$tmp"
+    dd if="$fd" of="$tmp" conv=notrunc status=none
+    local chipset p=()
+    chipset=$(rom_config_value "$tmp" CONFIG_IFD_CHIPSET)
+    [ -n "$chipset" ] && p=(-p "$chipset")
+    "$IFDTOOL" "${p[@]}" -i "ME:$me" -O "$tmp.2" "$tmp" >/dev/null
+    mv "$tmp.2" "$tmp"
+    if [[ "$(rom_config_value "$tmp" CONFIG_UNLOCK_FLASH_REGIONS)" == "y" ]]; then
+        "$IFDTOOL" "${p[@]}" -u -O "$tmp.2" "$tmp" >/dev/null
+        mv "$tmp.2" "$tmp"
+    fi
+    postbuild_cbfs_add "$payload" "$tmp"
+    if [[ "$stage" == "stage2" ]]; then
+        local vbt alg
+        vbt=$(get_vbt)
+        if [ -n "$vbt" ]; then
+            echoinf "Adding the VBT saved from the Apple firmware ($vbt)."
+            alg=$(rom_config_value "$tmp" CONFIG_VBT_CBFS_COMPRESSION_ALGORITHM)
+            "$CBFSTOOL" "$tmp" add -r COREBOOT -t raw -n vbt.bin -c "${alg:-lzma}" -f "$vbt"
+        fi
+    fi
+    mv "$tmp" "$out"
+}
+
+# Writes a built ROM as a prebuilt image: everything below the bios region
+# (descriptor and ME, both from the build machine) is erased, and the files
+# that assemble_rom adds per machine are removed.
+# $1: ROM; $2: layout; $3: output
+export_prebuilt() {
+    local base
+    base=$(bios_base "$2")
+    [ -n "$base" ] || die "no bios region in $2"
+    cp "$1" "$3"
+    head -c $((0x$base)) /dev/zero | tr '\0' '\377' | dd of="$3" conv=notrunc status=none
+    local f
+    for f in vbt.bin etc/grub.cfg; do
+        if "$CBFSTOOL" "$3" print -r COREBOOT | grep -q "^$f "; then
+            "$CBFSTOOL" "$3" remove -r COREBOOT -n "$f"
+        fi
+    done
+    echoinf "Exported $(basename "$3")"
 }
 
 coreboot_check_board() {
@@ -1073,6 +1210,7 @@ collect_info() {
         uname -a
         cat "$SYSROOT/proc/cmdline"
     } > "$out/system.txt" 2>&1 || true
+    cat "$SYSROOT/proc/meminfo" > "$out/meminfo.txt" 2>/dev/null || true
     sudo dmidecode > "$out/dmidecode.txt" 2>&1 || true
     sudo lspci -nnvvv > "$out/lspci.txt" 2>&1 || true
     lsusb > "$out/lsusb.txt" 2>&1 || true
@@ -1296,6 +1434,314 @@ show_status() {
     fi
 }
 
+# ------------------------------------------------------ guided install ---
+
+# Installs flashrom: from the kit's Debian packages when they match this
+# system (no internet needed), else from the distribution.
+install_deps() {
+    local need=()
+    [ -x "$FLASHROM" ] || need+=(flashrom)
+    command -v python3 >/dev/null || need+=(python3)
+    if [ ${#need[@]} -eq 0 ]; then
+        echoinf "flashrom ($FLASHROM) and python3 are installed."
+        return 0
+    fi
+    command -v apt-get >/dev/null ||
+        die "Install ${need[*]} with your distribution's package manager, then try again."
+    local debs=()
+    if [ -d "$DIR/debs" ] && [[ "$(cut -d. -f1 /etc/debian_version 2>/dev/null)" == \
+          "$(cat "$DIR/debs/DEBIAN_VERSION" 2>/dev/null)" ]]; then
+        debs=("$DIR"/debs/*.deb)
+    fi
+    if [ ${#debs[@]} -gt 0 ] && [[ " ${need[*]} " != *" python3 "* ]]; then
+        echotitle "Installing flashrom from the kit (no internet needed)..."
+        sudo apt-get install -y --no-download "${debs[@]}" ||
+            sudo dpkg -i "${debs[@]}" ||
+            die "Couldn't install the kit's packages. Connect to the internet and run: sudo apt install ${need[*]}"
+    else
+        echotitle "Installing ${need[*]} (needs internet)..."
+        sudo apt-get update && sudo apt-get install -y "${need[@]}" ||
+            die "Couldn't install ${need[*]}. Connect to the internet and try again."
+    fi
+    hash -r
+    for f in "$(command -v flashrom 2>/dev/null || true)" /usr/sbin/flashrom; do
+        if [ -n "$f" ] && [ -x "$f" ]; then FLASHROM="$f"; break; fi
+    done
+    [ -x "$FLASHROM" ] || die "flashrom still not found after installing it."
+    echoinf "flashrom installed: $FLASHROM"
+}
+
+# Whole-disk device of the live system's boot medium, if any.
+live_disk() {
+    local src
+    for m in /run/live/medium /lib/live/mount/medium /cdrom /run/initramfs/live; do
+        src=$(findmnt -no SOURCE "$m" 2>/dev/null || true)
+        [ -n "$src" ] && break
+    done
+    [ -n "$src" ] || return 0
+    lsblk -no PKNAME "$src" 2>/dev/null | head -1 | sed 's|^|/dev/|'
+}
+
+# Formats a USB drive as ext4 (label MMGA), mounts it and copies mmga onto
+# it. Everything mmga writes (dump, ROMs, backups) then survives power-offs,
+# which a live system's RAM disk doesn't.
+setup_usb() {
+    local live
+    live=$(live_disk)
+    local -a disks=()
+    local name tran size model
+    while read -r name tran size model; do
+        [[ "$tran" == "usb" ]] || continue
+        [[ "$name" == "$live" ]] && continue
+        # Never offer a live or installer medium, or a disk the running
+        # system uses.
+        lsblk -no FSTYPE "$name" 2>/dev/null | grep -qx iso9660 && continue
+        lsblk -no MOUNTPOINT "$name" 2>/dev/null | grep -qE '^(/|/boot.*|/run/live.*|/lib/live.*|/cdrom|\[SWAP\])$' && continue
+        # The disk mmga runs from is set up already.
+        if [[ "$(df --output=source "$DIR" 2>/dev/null | tail -1)" == "$name"* ]]; then
+            continue
+        fi
+        disks+=("$name|$size|$model")
+    done < <(lsblk -dpno NAME,TRAN,SIZE,MODEL 2>/dev/null)
+
+    if [ ${#disks[@]} -eq 0 ]; then
+        die "No USB drive found (other than the live USB). Plug one in (256 MB or more)
+and run \"./mmga setup-usb\" again."
+    fi
+    echo "${CBOL}USB drives:${CRST}"
+    local d
+    for d in "${disks[@]}"; do
+        IFS='|' read -r name size model <<< "$d"
+        echo "  ${name#/dev/}  $size  $model"
+    done
+    [ -n "$live" ] && echo "  (not listed: ${live#/dev/}, the live USB you booted from)"
+    echo
+    echo "${CRED}${CBOL}The drive you choose is ERASED completely.${CRST}"
+    local ans
+    echo -n "Type the name of the drive to use (e.g. ${disks[0]%%|*}), or press Enter to cancel: "
+    read -r ans || true
+    ans="${ans#/dev/}"
+    [ -n "$ans" ] || { echo "Cancelled."; exit 0; }
+    local dev=""
+    for d in "${disks[@]}"; do
+        [[ "${d%%|*}" == "/dev/$ans" ]] && dev="/dev/$ans"
+    done
+    [ -n "$dev" ] || die "\"$ans\" isn't one of the drives listed."
+
+    echotitle "Formatting $dev as ext4..."
+    local part
+    for part in $(lsblk -lnpo NAME "$dev" | tail -n +2) "$dev"; do
+        if findmnt -rno TARGET -S "$part" >/dev/null 2>&1; then
+            udisksctl unmount -b "$part" >/dev/null 2>&1 || sudo umount "$part" ||
+                die "Couldn't unmount $part. Close any window showing it and try again."
+        fi
+    done
+    sudo wipefs -a -q "$dev"
+    echo 'type=83' | sudo sfdisk -q "$dev"
+    sudo udevadm settle 2>/dev/null || sleep 2
+    part=$(lsblk -lnpo NAME "$dev" | sed -n 2p)
+    [ -n "$part" ] || die "The new partition on $dev didn't appear."
+    sudo mkfs.ext4 -q -F -L MMGA "$part"
+    sudo udevadm settle 2>/dev/null || sleep 2
+
+    local mnt=""
+    mnt=$(udisksctl mount -b "$part" 2>/dev/null | sed -n 's/^Mounted .* at \(.*\)$/\1/p' | sed 's/\.$//')
+    if [ -z "$mnt" ]; then
+        mnt=/mnt/mmga
+        sudo mkdir -p "$mnt"
+        sudo mount "$part" "$mnt"
+    fi
+    sudo chown "$(id -u):$(id -g)" "$mnt"
+
+    echotitle "Copying mmga to $mnt/mmga..."
+    cp -a "$DIR" "$mnt/mmga"
+    if [ -d "$WORK_DIR" ] && [[ "$WORK_DIR" != "$DIR/work" ]] && [ -n "$(ls -A "$WORK_DIR")" ]; then
+        cp -a "$WORK_DIR/." "$mnt/mmga/work/"
+    fi
+    sync
+    echoinf "Done. From now on, run mmga from the USB drive:"
+    echo
+    echo "    cd $mnt/mmga && ./mmga install"
+    echo
+    echo "After a reboot, the drive shows up in the file manager as \"MMGA\"; click it"
+    echo "to mount it, then use the same commands."
+}
+
+# Asks the user a yes/no question; returns 0 for yes.
+ask_yn() {
+    local ans
+    echo -n "$1 [y/N] "
+    read -r ans || true
+    [[ "$ans" =~ ^[Yy] ]]
+}
+
+install_preflight() {
+    check_machine
+    # Work done in a live system's RAM is gone at the next power off, and the
+    # dump in it may be the only copy of the Apple firmware.
+    local fstype
+    fstype=$(stat -f -c %T "$WORK_DIR" 2>/dev/null || echo unknown)
+    case "$fstype" in
+        tmpfs|ramfs|overlayfs|overlay|squashfs|aufs)
+            if [[ "${MMGA_ALLOW_VOLATILE:-0}" != "1" ]]; then
+                die "mmga runs from $fstype (the live system's RAM), which is wiped at power off.
+Plug in a USB drive and run \"./mmga setup-usb\" first."
+            fi ;;
+    esac
+    [ -x "$FLASHROM" ] || install_deps
+    if ! grep -qw "iomem=relaxed" "$SYSROOT/proc/cmdline" 2>/dev/null; then
+        echowarn "This kernel wasn't started with iomem=relaxed, so flashrom may be denied"
+        echowarn "access to the chip. If it fails: reboot, and at the live USB's boot menu"
+        echowarn "edit the entry (\"e\" in GRUB, Tab in the BIOS-mode menu), add"
+        echowarn "iomem=relaxed to the line with the kernel, and boot it."
+    fi
+    if [[ "${MMGA_ALLOW_NO_BATTERY:-0}" != "1" ]] && ! has_battery; then
+        echo
+        echo "${CRED}${CBOL}This MacBook has no battery.${CRST}"
+        echo "If the charger is disconnected, even for a moment, while the chip is"
+        echo "written (1-2 minutes each time), the laptop won't start again and only an"
+        echo "external programmer can fix it. Make sure the charger cable can't be"
+        echo "pulled or bumped (tape it down), and don't touch the laptop while it writes."
+        confirm "Do you accept this risk?" || { echo "Exiting."; exit 1; }
+        export MMGA_ALLOW_NO_BATTERY=1
+    fi
+}
+
+has_battery() {
+    local bat
+    for bat in "$SYSROOT"/sys/class/power_supply/*; do
+        [[ "$(cat "$bat/type" 2>/dev/null)" == "Battery" ]] || continue
+        [[ "$(cat "$bat/present" 2>/dev/null || echo 1)" == "0" ]] && continue
+        return 0
+    done
+    return 1
+}
+
+print_reboot_help() {
+    echo "  1. Shut down (don't reboot or suspend). Wait 10 seconds, then power on."
+    echo "  2. Boot the live USB again: $1"
+    echo "  3. At its boot menu, add iomem=relaxed to the kernel line as before."
+    echo "  4. Mount the MMGA drive (click it in the file manager), open a terminal and run:"
+    echo
+    echo "       cd $DIR && ./mmga install"
+}
+
+install_before_stage1() {
+    local self="$DIR/mmga"
+    echotitle "Step 1/4: checking the RAM..."
+    "$self" check-ram
+    if [ ! -f "$WORK_DIR/oem/dump.bin" ]; then
+        echotitle "Step 2/4: backing up the Apple firmware from the flash chip..."
+        "$self" dump
+    else
+        echoinf "Step 2/4: the Apple firmware is already backed up."
+    fi
+    echotitle "Step 3/4: making the coreboot images..."
+    "$self" prepare-stage1
+    "$self" build-stage1
+    "$self" prepare-stage2
+    "$self" build-stage2
+    if ! backup_done; then
+        local dest
+        dest="$(dirname "$DIR")/mmga-backups"
+        mkdir -p "$dest"
+        "$self" backup "$dest"
+        echowarn "When you can, also copy $dest to another computer or cloud storage."
+    fi
+
+    echotitle "Step 4/4: flashing stage 1."
+    echo "Everything is ready and checked. Flashing stage 1 writes the first 1 MiB of"
+    echo "the chip. Until you power off, \"./mmga flash-oem\" can undo it."
+    echo
+    "$self" flash-stage1
+    [ -f "$WORK_DIR/.flashed-stage1" ] || exit 0
+    echo
+    echo "${CGRN}${CBOL}Stage 1 is flashed.${CRST} Next:"
+    if [[ "$STAGE1_PAYLOAD" == "seabios" ]]; then
+        print_reboot_help "SeaBIOS starts it, or press Esc for its boot menu and pick it."
+    else
+        print_reboot_help "GRUB looks for it; if it doesn't find it, pick it from GRUB's menu."
+    fi
+    echo
+    echo "If the screen stays black after powering on, wait 2 minutes (the first boot"
+    echo "trains the memory), then hold the power button and try once more."
+}
+
+install_after_stage1() {
+    local self="$DIR/mmga"
+    echoinf "Stage 1 coreboot is running."
+    echotitle "Checking stage 1..."
+    local ok=1 mem oem_mem
+    mem=$(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' "$SYSROOT/proc/meminfo" 2>/dev/null || echo 0)
+    # 4 GiB machines show about 3.7-3.9 GiB, 8 GiB ones about 7.7.
+    if (( mem < 3500000 )); then
+        echowarn "Linux sees only $((mem / 1024)) MiB of RAM."
+        ok=0
+    else
+        echoinf "RAM: $((mem / 1024)) MiB"
+    fi
+    oem_mem=$(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' "$WORK_DIR/oem/info/meminfo.txt" 2>/dev/null || echo 0)
+    if (( oem_mem > 0 && mem < oem_mem * 9 / 10 )); then
+        echowarn "The Apple firmware showed $((oem_mem / 1024)) MiB of RAM."
+        ok=0
+    fi
+    if lsblk -dno TRAN 2>/dev/null | grep -qx sata; then
+        echoinf "The internal SSD is visible."
+    else
+        echowarn "The internal SSD isn't visible."
+        ok=0
+    fi
+    ask_yn "Do the keyboard, trackpad and screen work normally?" || ok=0
+    collect_info "$WORK_DIR/coreboot-info" >/dev/null 2>&1 || true
+    echoinf "Saved hardware information under coreboot to $WORK_DIR/coreboot-info."
+
+    if [[ "$ok" != "1" ]]; then
+        echo
+        echowarn "Something doesn't look right. Don't flash stage 2."
+        echo "Restore the Apple firmware with \"./mmga flash-oem\", and please report what"
+        echo "you saw (with $WORK_DIR/coreboot-info) on CB:32604 or the mmga issues page."
+        exit 1
+    fi
+
+    echotitle "Flashing stage 2 (the final firmware)..."
+    "$self" flash-stage2
+    [ -f "$WORK_DIR/.flashed-stage2" ] || exit 0
+    echo
+    echo "${CGRN}${CBOL}Done.${CRST} Shut down (don't reboot), wait 10 seconds, and power on."
+    if [[ "$PAYLOAD" == "edk2" ]]; then
+        echo "Press F2 at the logo for the boot menu and the setup pages."
+    fi
+    echo "Keep the MMGA drive: it holds your Apple firmware backup."
+}
+
+run_install() {
+    echo "${CBOL}mmga $VERSION guided install${CRST} ($MODEL, stage 1: $STAGE1_PAYLOAD, stage 2: $PAYLOAD)"
+    if [[ "$KIT" == "1" ]]; then
+        echoinf "Using the prebuilt kit: nothing is compiled."
+    else
+        echowarn "Building from source (COREBOOT_PATH is set). On the MacBook this takes long."
+    fi
+    install_preflight
+    if grep -qi coreboot <<< "$(bios_vendor)"; then
+        if [ -f "$WORK_DIR/.flashed-stage2" ]; then
+            echoinf "Stage 2 is flashed. If you haven't yet, shut down and power on; then"
+            echoinf "you're done. Keep the MMGA drive: it holds your Apple firmware backup."
+            exit 0
+        fi
+        [ -f "$WORK_DIR/.flashed-stage1" ] ||
+            die "coreboot is running, but this mmga directory has no record of flashing it.
+Run mmga from the drive you used for stage 1."
+        install_after_stage1
+    else
+        if [ -f "$WORK_DIR/.flashed-stage1" ]; then
+            die "Stage 1 is flashed, but the Apple firmware is still running: shut down
+(don't reboot), wait 10 seconds and power on. If it came back to the Apple
+firmware after a power cycle, run \"./mmga flash-oem\" and report it."
+        fi
+        install_before_stage1
+    fi
+}
+
 show_help() {
     echo "${CBOL}mmga $VERSION: Make MacBook Great Again!${CRST}
 
@@ -1315,6 +1761,13 @@ ${CBOL}Usage:${CRST}
 
 ${CBOL}Options:${CRST}
     -h, --help: show this help
+
+${CBOL}the easy way:${CRST}
+           install: guided install: checks, dump, build, backup, flash; run it
+                    again after each power cycle until it says it's done
+         setup-usb: format a USB drive (ext4) and copy mmga onto it, so your
+                    backups survive a live USB session
+              deps: install flashrom (from the kit if it has packages)
 
 ${CBOL}setup actions:${CRST}
              fetch: check out coreboot $COREBOOT_TAG and apply board patches
@@ -1355,7 +1808,7 @@ while test $# -gt 0; do
         *)
             if [ -z "$ACTION" ]; then
                 ACTION="$1"
-            elif [[ "$ACTION" == "backup" && -z "$ACTION_ARG" ]]; then
+            elif [[ "$ACTION" =~ ^(backup|export-prebuilt)$ && -z "$ACTION_ARG" ]]; then
                 ACTION_ARG="$1"
             else
                 die "Only one action at a time"
@@ -1376,6 +1829,7 @@ validate_coreboot_path
 
 case "$ACTION" in
     fetch)
+        [[ "$KIT" == "1" ]] && die "\"$ACTION\" isn't needed with the prebuilt kit (COREBOOT_PATH is empty)."
         command -v git >/dev/null || die "git not found"
         [ -d "$COREBOOT_PATH/.git" ] || die "$COREBOOT_PATH is not a git checkout"
         branch="mmga/$MODEL-$COREBOOT_TAG"
@@ -1416,6 +1870,7 @@ case "$ACTION" in
         ;;
 
     build-utils)
+        [[ "$KIT" == "1" ]] && die "\"$ACTION\" isn't needed with the prebuilt kit (COREBOOT_PATH is empty)."
         build_utils
         ;;
 
@@ -1534,6 +1989,7 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
         ;;
 
     config-stage1)
+        [[ "$KIT" == "1" ]] && die "\"$ACTION\" isn't needed with the prebuilt kit (COREBOOT_PATH is empty)."
         validate_payloads
         prepare_config_stage1
         echoinf "Config saved to ${CBOL}$WORK_DIR/config${CRST}"
@@ -1546,6 +2002,13 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
         # Before deleting the previous ROM: a failed check keeps it.
         validate_coreboot_tree
         rm -f "$WORK_DIR/stage1-coreboot.rom" "$WORK_DIR/stage1.rom"
+        if [[ "$KIT" == "1" ]]; then
+            assemble_rom "$WORK_DIR/stage1-coreboot.rom" stage1 "$STAGE1_PAYLOAD" \
+                "$WORK_DIR/stage1/flashregion_0_flashdescriptor.bin" \
+                "$WORK_DIR/stage1/flashregion_2_intel_me.bin"
+            verify_stage1_rom
+            exit 0
+        fi
         # Always build the stage 1 payload from the current sources: a cached
         # one may come from another coreboot or mmga version. build-stage2
         # reuses the one built here.
@@ -1626,6 +2089,7 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
         ;;
 
     config-stage2)
+        [[ "$KIT" == "1" ]] && die "\"$ACTION\" isn't needed with the prebuilt kit (COREBOOT_PATH is empty)."
         validate_payloads
         prepare_config_stage2
         echoinf "Config saved to ${CBOL}$WORK_DIR/config${CRST}"
@@ -1638,6 +2102,13 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
         # Before deleting the previous ROM: a failed check keeps it.
         validate_coreboot_tree
         rm -f "$WORK_DIR/stage2.rom"
+        if [[ "$KIT" == "1" ]]; then
+            assemble_rom "$WORK_DIR/stage2.rom" stage2 "$PAYLOAD" \
+                "$WORK_DIR/stage2/flashregion_0_flashdescriptor.bin" \
+                "$WORK_DIR/stage1/flashregion_2_intel_me.bin"
+            verify_stage2_rom
+            exit 0
+        fi
         prepare_config_stage2
         build_coreboot "$PAYLOAD"
         cp "$COREBOOT_PATH/build/coreboot.rom" "$WORK_DIR/stage2.rom"
@@ -1700,6 +2171,36 @@ after stage 1 was flashed and the laptop was powered off and on."
         echo
         echo "Now, shut down the laptop (DO NOT REBOOT, shut down), wait a few seconds,"
         echo "then power it up again."
+        ;;
+
+    export-prebuilt)
+        # For CI: write the built ROMs as prebuilt images for a release kit.
+        [ -n "$ACTION_ARG" ] || die "Usage: ./mmga export-prebuilt DIR"
+        [[ "$STAGE2_USE_FULL_ME" == "1" ]] && die "prebuilt images are made with STAGE2_USE_FULL_ME=0"
+        validate_executable CBFSTOOL "$CBFSTOOL"
+        mkdir -p "$ACTION_ARG"
+        case "${MMGA_EXPORT_STAGES:-stage1 stage2}" in *stage1*)
+            verify_stage1_rom
+            export_prebuilt "$WORK_DIR/stage1-coreboot.rom" "$DIR/layout-stage1.txt" \
+                "$ACTION_ARG/stage1-$STAGE1_PAYLOAD.rom" ;;
+        esac
+        case "${MMGA_EXPORT_STAGES:-stage1 stage2}" in *stage2*)
+            verify_stage2_rom
+            export_prebuilt "$WORK_DIR/stage2.rom" "$DIR/layout-stage2.txt" \
+                "$ACTION_ARG/stage2-$PAYLOAD.rom" ;;
+        esac
+        ;;
+
+    deps)
+        install_deps
+        ;;
+
+    setup-usb)
+        setup_usb
+        ;;
+
+    install)
+        run_install
         ;;
 
     *)

@@ -2,6 +2,8 @@ name: test
 
 on:
   push:
+    branches: ['**']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -11,9 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: bash -n
-        run: for f in mmga tests/run-e2e.sh tests/mock/sudo tests/mock/inteltool ; do bash -n "$f"; done
+        run: for f in mmga tests/run-e2e.sh tests/make-kit.sh tests/mock/sudo tests/mock/inteltool ; do bash -n "$f"; done
       - name: shellcheck
-        run: shellcheck -S warning -e SC1090,SC2086,SC2206,SC2207 mmga tests/run-e2e.sh
+        run: shellcheck -S warning -e SC1090,SC2086,SC2206,SC2207 mmga tests/run-e2e.sh tests/make-kit.sh
 
   e2e:
     # Same toolchain as coreboot 26.09 (GCC 15.2.0, binutils 2.46.1, iasl 20251212).
@@ -25,10 +27,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { payload: grub,    stage1: grub,    full_me: 0 }
-          - { payload: seabios, stage1: seabios, full_me: 0 }
-          - { payload: edk2,    stage1: seabios, full_me: 0 }
-          - { payload: grub,    stage1: grub,    full_me: 1 }
+          - { payload: grub,    stage1: grub,    full_me: 0, kit: true }
+          - { payload: seabios, stage1: seabios, full_me: 0, kit: true }
+          - { payload: edk2,    stage1: seabios, full_me: 0, kit: true }
+          - { payload: grub,    stage1: grub,    full_me: 1, kit: false }
     name: e2e (${{ matrix.stage1 }} -> ${{ matrix.payload }}, full ME ${{ matrix.full_me }})
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +50,25 @@ jobs:
           STAGE2_USE_FULL_ME: ${{ matrix.full_me }}
           MMGA_TEST_DIR: ${{ runner.temp }}/t
         run: tests/run-e2e.sh "${{ matrix.payload }}" "${{ matrix.stage1 }}"
+      - name: Export prebuilt images and test them as a kit
+        if: matrix.kit
+        env:
+          COREBOOT_PATH: ${{ runner.temp }}/coreboot
+          MMGA_CONFIG: ${{ runner.temp }}/t/config.inc
+          MMGA_WORK_DIR: ${{ runner.temp }}/t/work
+          MMGA_TEST_ROOT: ${{ runner.temp }}/t/root
+        run: |
+          ./mmga export-prebuilt "$RUNNER_TEMP/prebuilt"
+          unset MMGA_CONFIG MMGA_WORK_DIR MMGA_TEST_ROOT
+          tests/make-kit.sh "$RUNNER_TEMP/kt/kit" "$RUNNER_TEMP/prebuilt" "$COREBOOT_PATH"
+          MMGA_E2E_KIT="$RUNNER_TEMP/kt/kit" MMGA_E2E_REFERENCE="$RUNNER_TEMP/t/work" \
+            MMGA_TEST_DIR="$RUNNER_TEMP/tk" tests/run-e2e.sh "${{ matrix.payload }}" "${{ matrix.stage1 }}"
+      - name: Upload prebuilt images
+        if: matrix.kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-${{ matrix.stage1 }}-${{ matrix.payload }}
+          path: ${{ runner.temp }}/prebuilt/*.rom
       - name: Upload ROMs and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -59,3 +80,83 @@ jobs:
             ${{ runner.temp }}/t/*.txt
             ${{ runner.temp }}/t/flashrom.log
           if-no-files-found: ignore
+
+  # On a version tag: build the tools for Debian 13, pack the prebuilt kit,
+  # test it there, and publish it as a pre-release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, e2e]
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    permissions:
+      contents: write
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates build-essential \
+            libpci-dev zlib1g-dev pkg-config python3 xz-utils
+      - uses: actions/checkout@v4
+      - name: Fetch coreboot and build the tools
+        run: |
+          git config --global --add safe.directory '*'
+          git config --global user.name ci
+          git config --global user.email ci@localhost
+          git clone --filter=blob:none https://github.com/coreboot/coreboot.git "$RUNNER_TEMP/coreboot"
+          printf 'MODEL=macbookair5_2\nPAYLOAD=edk2\nSTAGE1_PAYLOAD=seabios\nCOREBOOT_PATH=%s\nCOREBOOT_TAG=%s\n' \
+            "$RUNNER_TEMP/coreboot" "$(. ./config.inc; echo "$COREBOOT_TAG")" > "$RUNNER_TEMP/build.inc"
+          printf 'IFDTOOL=%s/util/ifdtool/ifdtool\nCBFSTOOL=%s/util/cbfstool/cbfstool\nINTELTOOL=%s/util/inteltool/inteltool\n' \
+            "$RUNNER_TEMP/coreboot" "$RUNNER_TEMP/coreboot" "$RUNNER_TEMP/coreboot" >> "$RUNNER_TEMP/build.inc"
+          MMGA_CONFIG="$RUNNER_TEMP/build.inc" ./mmga fetch
+          MMGA_CONFIG="$RUNNER_TEMP/build.inc" ./mmga build-utils
+      - name: Download flashrom packages for Debian 13
+        run: |
+          mkdir -p "$RUNNER_TEMP/debs" && cd "$RUNNER_TEMP/debs"
+          pkgs=$(apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts \
+                 --no-breaks --no-replaces --no-enhances flashrom | grep -E '^[a-z0-9]' | sort -u)
+          keep=""
+          for p in $pkgs; do
+            # The live system has these already; never replace its libc etc.
+            apt-cache show "$p" 2>/dev/null | grep -qE '^(Priority: (required|important)|Essential: yes)' && continue
+            keep="$keep $p"
+          done
+          echo "packages:$keep"
+          apt-get download $keep
+          cut -d. -f1 /etc/debian_version > DEBIAN_VERSION
+          ls -l
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: prebuilt-*
+          path: ${{ runner.temp }}/a
+      - name: Pack the kit
+        run: |
+          a="$RUNNER_TEMP/a"; p="$RUNNER_TEMP/prebuilt"
+          mkdir -p "$p"
+          cp "$a/prebuilt-grub-grub/stage1-grub.rom" "$a/prebuilt-grub-grub/stage2-grub.rom" \
+             "$a/prebuilt-seabios-seabios/stage1-seabios.rom" "$a/prebuilt-seabios-seabios/stage2-seabios.rom" \
+             "$a/prebuilt-seabios-edk2/stage2-edk2.rom" "$p/"
+          tests/make-kit.sh "$RUNNER_TEMP/mmga-${GITHUB_REF_NAME}" "$p" "$RUNNER_TEMP/coreboot" "$RUNNER_TEMP/debs"
+      - name: Test the kit on Debian 13
+        run: |
+          # On a copy: the tests write next to the kit and briefly damage it.
+          for combo in "edk2 seabios" "grub grub" "seabios seabios" "edk2 grub"; do
+            set -- $combo
+            rm -rf "$RUNNER_TEMP/kt" && mkdir "$RUNNER_TEMP/kt"
+            cp -a "$RUNNER_TEMP/mmga-${GITHUB_REF_NAME}" "$RUNNER_TEMP/kt/kit"
+            MMGA_E2E_KIT="$RUNNER_TEMP/kt/kit" MMGA_TEST_DIR="$RUNNER_TEMP/t-$1-$2" \
+              tests/run-e2e.sh "$1" "$2"
+          done
+      - name: Make the archive
+        run: |
+          cd "$RUNNER_TEMP"
+          tar czf "mmga-${GITHUB_REF_NAME}-macbookair5_2.tar.gz" "mmga-${GITHUB_REF_NAME}"
+          sha256sum "mmga-${GITHUB_REF_NAME}-macbookair5_2.tar.gz" > "mmga-${GITHUB_REF_NAME}-macbookair5_2.tar.gz.sha256"
+      - uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          name: mmga ${{ github.ref_name }} (coreboot 26.09) - untested on hardware
+          body_path: .github/release-notes.md
+          files: |
+            ${{ runner.temp }}/mmga-${{ github.ref_name }}-macbookair5_2.tar.gz
+            ${{ runner.temp }}/mmga-${{ github.ref_name }}-macbookair5_2.tar.gz.sha256

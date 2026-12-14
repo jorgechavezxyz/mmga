@@ -353,6 +353,51 @@ It's almost the same, except that `bios` fills all the remaining space. Then we
 build coreboot again, flash `me`, `bios` and `fd` and power off again. On the
 next cold boot we will have completely corebooted MacBook. This is **stage2**.
 
+## Quick install (prebuilt kit)
+
+Each [release](https://github.com/jorgechavezxyz/mmga/releases) has a kit
+with the coreboot images and tools already built (for Debian 13), so nothing
+is compiled on the MacBook. mmga adds your machine's own flash descriptor and
+Intel ME to the images; it's the same result as building from source, and CI
+checks that it is.
+
+You need a Debian 13 live USB and a second USB drive (256 MB or more).
+
+1. Boot the live USB. At its boot menu, edit the entry ("e"), add
+   `iomem=relaxed` to the line that starts with `linux`, and boot it
+   (Ctrl-X or F10).
+2. Download the kit and unpack it:
+   `tar xzf mmga-*-macbookair5_2.tar.gz && cd mmga-*/`
+3. Plug in the second USB drive and run `./mmga setup-usb`. It lists USB
+   drives (never the live USB or the internal SSD), formats the one you name
+   as ext4 (label MMGA) and copies mmga onto it. Your firmware backup and all
+   of mmga's files live there from then on, so a power-off doesn't lose them.
+4. `cd` into the copy, as `setup-usb` shows, and run `./mmga install`. It
+   installs flashrom from the kit, checks the machine and the RAM, backs up
+   the Apple firmware, makes both images, writes a verified backup, and
+   flashes stage 1 after you type `YES`.
+5. Shut down (don't reboot), power on and boot the live USB again (SeaBIOS
+   starts it; Esc shows its boot menu), with `iomem=relaxed` as in step 1.
+   Mount the MMGA drive (click it in the file manager), and run
+   `./mmga install` from it again. It checks that RAM, the SSD, keyboard and
+   screen work, saves hardware information for bug reports, and flashes
+   stage 2.
+6. Shut down, power on. Press F2 at the logo for the boot menu and setup.
+
+`./mmga install` can be run at any time: it picks up where you left off.
+When something fails, it stops before writing anything.
+
+**No battery?** Flashing then depends entirely on the charger: if it's
+disconnected, even for a moment, while the chip is written (1-2 minutes per
+stage), the laptop won't start again. mmga refuses to flash without a battery
+unless you confirm that (`install` asks; otherwise set
+`MMGA_ALLOW_NO_BATTERY=1`). Tape the charger cable down and don't touch the
+laptop while it writes.
+
+The kit's defaults are SeaBIOS for stage 1 (it boots live USB drives most
+reliably) and edk2 for stage 2. A custom boot logo and `STAGE2_USE_FULL_ME=1`
+need a build from source (below).
+
 ## Usage instructions
 
 The **mmga** script automates the steps described above.
@@ -364,6 +409,13 @@ The **mmga** script automates the steps described above.
 ```
 
 ```
+the easy way:
+           install: guided install: checks, dump, build, backup, flash; run it
+                    again after each power cycle until it says it's done
+         setup-usb: format a USB drive (ext4) and copy mmga onto it, so your
+                    backups survive a live USB session
+              deps: install flashrom (from the kit if it has packages)
+
 setup actions:
              fetch: check out coreboot $COREBOOT_TAG and apply board patches
        build-utils: build ifdtool, cbfstool and inteltool
@@ -404,13 +456,17 @@ boards.
 
 ### Choosing the payload
 
-* **GRUB** (default) boots Linux directly from coreboot, including encrypted
-  `/boot`. It's also the recommended stage 1 payload.
+Defaults: SeaBIOS for stage 1, edk2 for stage 2.
+
+* **GRUB** boots Linux directly from coreboot, including encrypted `/boot`.
+  As stage 1 payload it's the better choice if you run stage 2 from an
+  installed Linux rather than a live USB.
 * **SeaBIOS** provides legacy BIOS boot (MBR, or GPT with a BIOS boot
-  partition). The internal-keyboard bug in older SeaBIOS versions is fixed:
-  the keyboard was confirmed working with SeaBIOS 1.17.0 on a MacBook Air
-  5,2.
-* **edk2** (`PAYLOAD=edk2`, stage 2 only) gives you UEFI, so existing EFI
+  partition), which is how it boots live USB drives; that makes it the
+  default stage 1 payload. The internal-keyboard bug in older SeaBIOS
+  versions is fixed: the keyboard was confirmed working with SeaBIOS 1.17.0
+  on a MacBook Air 5,2.
+* **edk2** (default, stage 2 only) gives you UEFI, so existing EFI
   installs keep booting. It's built from MrChromebox's edk2 tree, with a
   graphical setup menu, a boot menu and Secure Boot support. Before flashing
   stage 2, make sure your EFI partition has the fallback boot file

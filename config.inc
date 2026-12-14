@@ -1,12 +1,15 @@
 # Your MacBook model. Supported: macbookair5_2, macbookair4_2
 MODEL=macbookair5_2
 
-# Payload for the final (stage2) ROM: grub, seabios or edk2 (UEFI).
-PAYLOAD=grub
+# Payload for the final (stage2) ROM: edk2 (UEFI, with a setup menu), grub
+# or seabios.
+PAYLOAD=edk2
 
-# Payload for the small temporary stage1 ROM: grub or seabios. It must be
-# able to boot the Linux system you'll use to run stage2. edk2 doesn't fit.
-STAGE1_PAYLOAD=grub
+# Payload for the small temporary stage1 ROM: seabios or grub. It must be
+# able to boot the Linux system you'll use to run stage2: SeaBIOS boots live
+# USB drives most reliably, GRUB boots an installed Linux directly. edk2
+# doesn't fit.
+STAGE1_PAYLOAD=seabios
 
 # Boot logo for the edk2 payload: an uncompressed 24-bit BMP. Unset (the
 # default) uses logo/bootsplash.bmp; empty ("") uses coreboot's hare.
@@ -15,7 +18,8 @@ STAGE1_PAYLOAD=grub
 # If empty, default grub.cfg (from this repo) will be used. Skip if you don't use GRUB.
 GRUB_CFG_PATH=
 
-# Path to cloned coreboot repo.
+# Path to cloned coreboot repo. Leave empty with the prebuilt release kit
+# (it has a prebuilt/ directory): then nothing is compiled.
 COREBOOT_PATH=
 
 # coreboot release the board patches in patches/$MODEL are made for.
@@ -30,7 +34,8 @@ COREBOOT_TAG=26.09
 # meson setup builddir && meson compile -C builddir
 # sudo meson install -C builddir
 #
-FLASHROM=/usr/local/sbin/flashrom
+# Empty: use the installed one ("./mmga deps" installs it).
+FLASHROM=
 
 # In case if flashrom detects multiple chips, put "-c CHIP_MODEL" here.
 FLASHROM_ARGS=
