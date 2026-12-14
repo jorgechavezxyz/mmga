@@ -381,7 +381,7 @@ for c in CONFIG_BOARD_APPLE_MACBOOKAIR5_2=y CONFIG_USE_NATIVE_RAMINIT=y CONFIG_U
 done
 if [[ "$PAYLOAD" == "edk2" ]]; then
     for c in CONFIG_GENERIC_LINEAR_FRAMEBUFFER=y CONFIG_SMMSTORE=y CONFIG_EDK2_SECURE_BOOT_SUPPORT=y \
-             CONFIG_DRIVERS_OPTION_CFR=y CONFIG_USE_UEFI_VARIABLE_STORE=y \
+             CONFIG_DRIVERS_OPTION_CFR=y CONFIG_USE_UEFI_VARIABLE_STORE=y CONFIG_IGD_DEFAULT_UMA_SIZE_64MB=y \
              "CONFIG_EDK2_BOOTSPLASH_FILE=\"$MMGA_DIR/logo/bootsplash.bmp\""; do
         grep -qxF "$c" "$T/config" && pass "final ROM: $c" || fail "final ROM lacks $c"
     done

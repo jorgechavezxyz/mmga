@@ -907,6 +907,14 @@ config_write_payload() {
             # until then, so unsigned kernels keep booting.
             echo "CONFIG_EDK2_SECURE_BOOT_SUPPORT=y" >> "$file"
             echo "# CONFIG_EDK2_SECURE_BOOT_DEFAULT_ENABLE is not set" >> "$file"
+            if [[ "${MODEL_HAS_SETUP_MENU[$MODEL]}" == "1" ]]; then
+                # The setup menu saves options as UEFI variables in SMMSTORE;
+                # coreboot must read them from there, not from CMOS. Keep
+                # the 64 MiB UMA that cmos.default sets.
+                echo "CONFIG_USE_UEFI_VARIABLE_STORE=y" >> "$file"
+                echo "# CONFIG_USE_OPTION_TABLE is not set" >> "$file"
+                echo "CONFIG_IGD_DEFAULT_UMA_SIZE_64MB=y" >> "$file"
+            fi
             if [ -n "$BOOTSPLASH" ]; then
                 echo "CONFIG_EDK2_BOOTSPLASH_FILE=\"$BOOTSPLASH\"" >> "$file"
             fi

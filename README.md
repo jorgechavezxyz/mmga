@@ -426,7 +426,7 @@ order, Secure Boot), the MacBook Air 5,2 has:
 |---|---|---|---|
 | Processor | Hyper-Threading | on | Turns off the second thread of each core. |
 | Processor | Bi-directional PROCHOT# | on | Off: the CPU ignores the SMC's "slow down" signal, which the SMC sends when there's no battery (the CPU then stays at 800 MHz). Without a battery, the charger may then cut out under load and the laptop turns off. The CPU's own thermal protection always stays on. |
-| Graphics | IGD UMA Size | 32M | RAM reserved for the GPU before the OS starts. Linux and Windows allocate more themselves. |
+| Graphics | IGD UMA Size | 64M | RAM reserved for the GPU before the OS starts. Linux and Windows allocate more themselves. |
 | Power | Restore AC Power Loss | off | With no battery: whether plugging in the charger turns the laptop on. |
 
 - **Secure Boot** is supported but off. edk2's default keys (PK, KEK, db,
