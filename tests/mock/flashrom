@@ -78,6 +78,8 @@ assert len(chip) == SIZE
 print("flashrom v1.4.0 (mock) on Linux")
 print("Found chipset \"Intel QS77\".")
 print("Enabling flash write... ")
+if os.environ.get("MOCK_EXTRA_OUTPUT"):
+    print(os.environ["MOCK_EXTRA_OUTPUT"])
 for l in freg_lines(chip):
     print(l)
 for n, (s, e, kind) in enumerate(protections()):

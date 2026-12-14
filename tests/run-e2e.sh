@@ -244,6 +244,18 @@ else
 fi
 unset MOCK_CORRUPT_REGION
 
+# Recovery while still on the Apple firmware (its BIOS region is protected).
+: > "$MOCK_LOG"
+expect_ok "flash-oem on the Apple firmware after a failed stage 1" mmga_yes flash-oem
+cmp -s "$MOCK_CHIP" "$T/oem.bin" && pass "chip restored to the OEM firmware" || fail "OEM restore on Apple firmware"
+[[ "$(grep '^write' "$MOCK_LOG" | tr '\n' ' ')" == "write me write fd " ]] &&
+    pass "only me and fd rewritten" || fail "flash-oem wrote: $(tr '\n' ' ' < "$MOCK_LOG")"
+
+# BIOS write enable can't be set (e.g. SMM BIOS write protection).
+export MOCK_EXTRA_OUTPUT="Warning: Setting BIOS Control at 0xdc from 0x2a to 0x2b failed."
+expect_fail "flash-stage1 refuses when flash writes can't be enabled" mmga_yes flash-stage1
+unset MOCK_EXTRA_OUTPUT
+
 # ------------------------------------------------------- stage1 flash ------
 
 section "flash-stage1"
@@ -311,6 +323,11 @@ for c in CONFIG_BOARD_APPLE_MACBOOKAIR5_2=y CONFIG_USE_NATIVE_RAMINIT=y CONFIG_U
          CONFIG_NO_UART_ON_SUPERIO=y CONFIG_MAINBOARD_USE_LIBGFXINIT=y CONFIG_HAVE_ACPI_RESUME=y; do
     grep -qx "$c" "$T/config" && pass "final ROM: $c" || fail "final ROM lacks $c"
 done
+if [[ "$PAYLOAD" == "edk2" ]]; then
+    for c in CONFIG_GENERIC_LINEAR_FRAMEBUFFER=y CONFIG_SMMSTORE=y; do
+        grep -qx "$c" "$T/config" && pass "final ROM: $c" || fail "final ROM lacks $c"
+    done
+fi
 for c in CONFIG_CONSOLE_SERIAL=y CONFIG_BOOTMEDIA_SMM_BWP=y CONFIG_LOCK_MANAGEMENT_ENGINE=y; do
     grep -qx "$c" "$T/config" && fail "final ROM has $c" || pass "final ROM: no $c"
 done

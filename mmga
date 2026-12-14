@@ -35,6 +35,9 @@ FLASH_SIZE=$((8 * 1024 * 1024))
 STAGE1_ROM_SIZE=$((1024 * 1024))
 STAGE1_ME_MAX=$((128 * 1024))
 
+# Regions written by flash(), in this order: the descriptor always goes last.
+FLASH_REGIONS="me bios fd"
+
 if [ -t 1 ] && command -v tput >/dev/null 2>&1; then
     CBOL=$(tput bold); CRST=$(tput sgr0)
     CRED=$(tput setaf 1); CGRN=$(tput setaf 2); CYAN=$(tput setaf 6)
@@ -389,7 +392,8 @@ precheck_flash() {
     local layout="$1"
     shift
     local out ranges
-    ranges="$(layout_ranges "$layout" fd me bios) $*"
+    # shellcheck disable=SC2086
+    ranges="$(layout_ranges "$layout" $FLASH_REGIONS) $*"
 
     echotitle "Checking flash write protections..."
     out=$(flashrom_probe)
@@ -402,6 +406,12 @@ precheck_flash() {
     fi
     if grep -q "Multiple flash chip definitions match" <<< "$out"; then
         die "flashrom detected multiple chips. Put \"-c CHIP_MODEL\" into FLASHROM_ARGS."
+    fi
+    # If flashrom can't set BIOS Write Enable (SMM BIOS write protection or
+    # BIOS lock), every write would fail; stop before trying.
+    if grep -qE "Setting BIOS Control at .* failed|Failed to enable flash write|BIOS region SMM protection is enabled|locks could not be disabled" <<< "$out"; then
+        die "flashrom can't enable writes to the flash chip on this boot.
+If you resumed from S3 (suspend), do a full power off and try again."
     fi
     if ! grep -q "(8192 kB," <<< "$out"; then
         die "flashrom didn't report an 8192 kB flash chip. This chip is not supported by mmga."
@@ -428,14 +438,14 @@ flash() {
     # Write the flash descriptor last: until it is replaced, the old layout
     # stays active, so a failure while writing me/bios is recoverable
     # without an external programmer more often than a broken descriptor.
-    for m in me bios fd; do
+    for m in $FLASH_REGIONS; do
         echotitle "Flashing $m..."
         if ! sudo "$FLASHROM" $FLASHROM_ARGS \
             -p internal:laptop=force_I_want_a_brick \
             -w "$rom" -l "$layout" -i "$m" -N; then
             echoerr "Flashing $m FAILED."
             echoerr "DO NOT power off or reboot. Retry the same command; if it keeps"
-            echoerr "failing, flash work/oem/dump.bin back with \"./mmga flash-oem\"."
+            echoerr "failing, restore the original firmware with \"./mmga flash-oem\"."
             exit 1
         fi
     done
@@ -462,7 +472,7 @@ verify_readback() {
     sudo chown "$(id -u):$(id -g)" "$rb" 2>/dev/null || true
     [ "$(filesize "$rb")" -eq "$FLASH_SIZE" ] || die "read-back has the wrong size"
 
-    for m in fd me bios; do
+    for m in $FLASH_REGIONS; do
         region_bounds "$layout" "$m"
         covered=$((covered + REG_END - REG_START + 1))
         if range_equal "$rom" "$rb" "$REG_START" $((REG_END - REG_START + 1)); then
@@ -495,13 +505,13 @@ firmware with \"./mmga flash-oem\" and ask for help."
     echoinf "The whole chip matches what was intended."
 }
 
-# Print "start length" (decimal) of chip areas not covered by fd/me/bios.
+# Print "start length" (decimal) of chip areas not covered by FLASH_REGIONS.
 # $1: layout
 uncovered_ranges() {
     local layout="$1"
     local -a bounds=()
     local m
-    for m in fd me bios; do
+    for m in $FLASH_REGIONS; do
         region_bounds "$layout" "$m"
         bounds+=("$REG_START $REG_END")
     done
@@ -1177,11 +1187,18 @@ after stage 1 was flashed and the laptop was powered off and on."
         validate_executable FLASHROM "$FLASHROM"
         verify_oem_dump
 
+        if ! grep -qi coreboot <<< "$(bios_vendor)"; then
+            # Still on the Apple firmware, e.g. flash-stage1 failed half-way.
+            # Its BIOS region is write-protected, but stage 1 only ever
+            # touches fd and me, so restoring those is enough.
+            echoinf "Running the Apple firmware: restoring the fd and me regions only."
+            FLASH_REGIONS="me fd"
+        fi
         precheck_flash "$WORK_DIR/oem/layout.txt"
         confirm "About to flash OEM firmware back." || { echo "Exiting."; exit; }
 
         flash "$WORK_DIR/oem/dump.bin" "$WORK_DIR/oem/layout.txt"
-        verify_readback "$WORK_DIR/oem/dump.bin" "$WORK_DIR/oem/layout.txt"
+        verify_readback "$WORK_DIR/oem/dump.bin" "$WORK_DIR/oem/layout.txt" "$WORK_DIR/oem/dump.bin"
         echotitle "Done."
 
         echo

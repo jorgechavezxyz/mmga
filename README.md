@@ -84,6 +84,14 @@ do the same manually.
   - `me_cleaner.py` was run directly, which fails on distributions without a
     `python` command (most of them now); it's run with `python3`.
   - A failed re-dump could replace the existing OEM backup.
+  - `flash-oem` could not work from the Apple firmware (its BIOS region is
+    write-protected), so there was no internal way back after a failed
+    stage 1. From the Apple firmware it now restores only the fd and me
+    regions, the only ones stage 1 writes.
+  - If flashrom can't enable flash writes at all (BIOS lock / SMM
+    protection), mmga now stops before trying.
+  - grub.cfg no longer sets up a serial console the MacBook doesn't have,
+    and doesn't fail on a missing background image or font.
 - **MacBook Pro 8,1 and 10,1 removed.** Their Gerrit changes haven't been
   ported to current coreboot. Use the original mmga with an old coreboot tree
   for those.
@@ -110,8 +118,9 @@ do the same manually.
 * MacBook Air 5,2 (13'' Mid 2012, A1466, board 820-3209) (`macbookair5_2`):
   patched port, see above. According to the original author, Linux, Wi-Fi,
   S3 suspend, both USB ports, the trackpad, graphics (libgfxinit), the
-  camera, the SD reader and usbdebug work. Thunderbolt doesn't work, and
-  headphone audio is known to sound bad.
+  camera, the SD reader and usbdebug work. Thunderbolt doesn't work (the
+  controller is disabled in the port; external displays on that port are
+  untested), and headphone audio is known to sound bad.
 * MacBook Air 4,2 (13'' Mid 2011) (`macbookair4_2`): upstream coreboot, no
   patches needed.
 
