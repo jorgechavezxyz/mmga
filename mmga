@@ -825,7 +825,13 @@ config_write_payload() {
         return
     fi
     case "$payload" in
-        grub)    echo "CONFIG_PAYLOAD_GRUB2=y" >> "$file" ;;
+        grub)
+            # GRUB 2.14 doesn't build with coreboot's i386-elf toolchain
+            # (https://ticket.coreboot.org/issues/663), so use 2.12.
+            echo "CONFIG_PAYLOAD_GRUB2=y" >> "$file"
+            echo "CONFIG_GRUB2_REVISION=y" >> "$file"
+            echo "CONFIG_GRUB2_REVISION_ID=\"grub-2.12\"" >> "$file"
+            ;;
         seabios) echo "CONFIG_PAYLOAD_SEABIOS=y" >> "$file" ;;
         edk2)
             echo "CONFIG_PAYLOAD_EDK2=y" >> "$file"
