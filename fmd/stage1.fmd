@@ -1,0 +1,11 @@
+# Flash map of the 1 MiB stage 1 image. The descriptor's bios region is
+# 0x21000-0xfffff (layout-stage1.txt). coreboot's default map aligns the BIOS
+# area to 64 KiB, which wastes 0x21000-0x2ffff; this one uses all of it, so a
+# GRUB payload fits. Same areas as the default x86 map.
+FLASH 1M {
+	BIOS@0x21000 0xdf000 {
+		RW_MRC_CACHE@0x0 0x10000
+		FMAP@0x10000 0x1000
+		COREBOOT(CBFS)
+	}
+}

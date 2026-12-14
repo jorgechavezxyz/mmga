@@ -850,7 +850,7 @@ prepare_config_stage1() {
 CONFIG_IFD_BIN_PATH="$WORK_DIR/stage1/flashregion_0_flashdescriptor.bin"
 CONFIG_ME_BIN_PATH="$WORK_DIR/stage1/flashregion_2_intel_me.bin"
 CONFIG_COREBOOT_ROMSIZE_KB_1024=y
-CONFIG_CBFS_SIZE=0xd0000
+CONFIG_FMDFILE="$DIR/fmd/stage1.fmd"
 EOF
     config_write_payload "$file" "$STAGE1_PAYLOAD"
 }

@@ -83,6 +83,12 @@ do the same manually.
 - **`status` and `prepare-all`.** `./mmga status` shows what is done and the
   next step. `./mmga prepare-all` runs the RAM check, dump and both builds
   in one go; nothing is flashed.
+- **Bigger stage 1.** Stage 1 uses a custom flash map (`fmd/stage1.fmd`)
+  that covers the whole 892 KiB bios region; the default map wasted 60 KiB,
+  and GRUB didn't fit.
+- **GRUB 2.12.** GRUB 2.14 doesn't build with coreboot's toolchain
+  ([ticket #663](https://ticket.coreboot.org/issues/663)), so mmga builds
+  GRUB 2.12, the version coreboot used before.
 - **`collect-info`.** `dump` also saves `lspci`, `dmidecode`, codec dumps,
   the VBT and ACPI tables from the Apple firmware into `work/oem/info`, which
   helps if something doesn't work under coreboot later.
@@ -548,7 +554,6 @@ coreboot.
 
 ## TODO
 
-- Support custom FMAP for larger first-stage `bios` partition
 - Port MacBook Pro 8,1 / 10,1 and iMac 13,1 patches to current coreboot
 
 ## Misc
