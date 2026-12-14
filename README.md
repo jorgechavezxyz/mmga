@@ -177,8 +177,10 @@ If your memory isn't supported, collect the output of
 share it on [CB:32604](https://review.coreboot.org/c/coreboot/+/32604) or the
 coreboot mailing list. That's how 4 GiB Micron support was added in 2023.
 
-You can set `MMGA_FORCE_RAMCFG=1` to skip the RAM check, but only if you have
-an external programmer ready.
+`MMGA_FORCE_RAMCFG=1` skips the RAM check. It is only useful if you have
+added support for your RAMCFG to the board patch yourself: the unmodified
+port halts during RAM init on any other value, so forcing it guarantees a
+laptop that doesn't boot.
 
 ### System requirements
 
@@ -462,6 +464,25 @@ This may take a while. Don't interrupt it.
 
 If there were no errors, power off the machine again, wait a few seconds and
 power it on.
+
+#### Checks after flashing
+
+After stage 1 boots, before flashing stage 2:
+- `cat /sys/class/dmi/id/bios_vendor` says `coreboot`.
+- `free -h` shows all of your RAM (4 or 8 GiB).
+- The keyboard, trackpad and screen work, and Linux sees the SSD.
+
+If any of these fail, don't flash stage 2. Run `./mmga flash-oem` to go back.
+
+After stage 2, check (and please report the results on
+[CB:32604](https://review.coreboot.org/c/coreboot/+/32604)):
+- Suspend and resume (close and open the lid), several times.
+- Battery and AC status, screen brightness keys, Wi-Fi, Bluetooth, camera,
+  SD reader, speakers, mic and headphones.
+- Fans and keyboard backlight (`applesmc`: `sensors`,
+  `/sys/class/leds/smc::kbd_backlight`).
+- Save the coreboot log with `sudo cbmem -1 > coreboot.log` (build `cbmem`
+  from `util/cbmem` in the coreboot tree).
 
 ## FAQ
 
