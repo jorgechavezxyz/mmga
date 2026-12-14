@@ -44,8 +44,14 @@ jobs:
           apt-get update && apt-get install -y autoconf-archive libpci-dev
       - name: Clone coreboot
         run: git clone --filter=blob:none https://github.com/coreboot/coreboot.git "$RUNNER_TEMP/coreboot"
+      - name: Clone gnulib (for GRUB)
+        # GRUB's bootstrap clones gnulib from git.savannah.gnu.org, which is
+        # often unreachable from CI; the official GitHub mirror is used instead.
+        if: matrix.payload == 'grub' || matrix.stage1 == 'grub'
+        run: git clone --filter=blob:none https://github.com/coreutils/gnulib.git "$RUNNER_TEMP/gnulib"
       - name: Run end-to-end test
         env:
+          GNULIB_SRCDIR: ${{ (matrix.payload == 'grub' || matrix.stage1 == 'grub') && format('{0}/gnulib', runner.temp) || '' }}
           COREBOOT_PATH: ${{ runner.temp }}/coreboot
           STAGE2_USE_FULL_ME: ${{ matrix.full_me }}
           MMGA_TEST_DIR: ${{ runner.temp }}/t
