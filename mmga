@@ -898,6 +898,14 @@ postbuild_cbfs_add() {
     fi
 }
 
+build_utils() {
+    local u
+    for u in ifdtool cbfstool inteltool; do
+        echotitle "Building $u..."
+        make -C "$COREBOOT_PATH/util/$u" -j"$(nproc_safe)"
+    done
+}
+
 # $1: payload
 build_coreboot() {
     validate_coreboot_tree
@@ -911,6 +919,8 @@ build_coreboot() {
         make olddefconfig
         make -j"$(nproc_safe)"
     )
+    # "make distclean" also removed the utilities built in util/.
+    build_utils
     postbuild_cbfs_add "$1"
 }
 
@@ -1300,10 +1310,7 @@ case "$ACTION" in
         ;;
 
     build-utils)
-        for u in ifdtool cbfstool inteltool; do
-            echotitle "Building $u..."
-            make -C "$COREBOOT_PATH/util/$u" -j"$(nproc_safe)"
-        done
+        build_utils
         ;;
 
     check-ram)
