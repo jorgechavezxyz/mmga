@@ -58,9 +58,15 @@ ME_CLEANER=$TESTS/mock/me_cleaner.py
 CFG
 . "$MMGA_CONFIG"
 
-set_machine() { # product bios_vendor ac_online
+set_machine() { # product bios_vendor ac_online [battery% [resumes [lockdown]]]
     mkdir -p "$MMGA_TEST_ROOT/sys/class/dmi/id" "$MMGA_TEST_ROOT/proc" \
-        "$MMGA_TEST_ROOT/sys/class/power_supply/ADP1"
+        "$MMGA_TEST_ROOT/sys/class/power_supply/ADP1" \
+        "$MMGA_TEST_ROOT/sys/class/power_supply/BAT0" \
+        "$MMGA_TEST_ROOT/sys/power/suspend_stats" "$MMGA_TEST_ROOT/sys/kernel/security"
+    echo Battery > "$MMGA_TEST_ROOT/sys/class/power_supply/BAT0/type"
+    echo "${4:-80}" > "$MMGA_TEST_ROOT/sys/class/power_supply/BAT0/capacity"
+    echo "${5:-0}" > "$MMGA_TEST_ROOT/sys/power/suspend_stats/success"
+    echo "${6:-[none] integrity confidentiality}" > "$MMGA_TEST_ROOT/sys/kernel/security/lockdown"
     echo "$1" > "$MMGA_TEST_ROOT/sys/class/dmi/id/product_name"
     echo "$2" > "$MMGA_TEST_ROOT/sys/class/dmi/id/bios_vendor"
     echo "$3" > "$MMGA_TEST_ROOT/sys/class/power_supply/ADP1/online"
@@ -185,6 +191,12 @@ expect_ok "dump" mmga dump
 cmp -s "$MMGA_WORK_DIR/oem/dump.bin" "$T/oem.bin" && pass "dump equals chip" || fatal "dump differs"
 grep -q "00190000:007fffff bios" "$MMGA_WORK_DIR/oem/layout.txt" && pass "OEM layout parsed" || fatal "OEM layout"
 expect_fail "second dump refuses to replace the backup" mmga dump
+[ -x "$MMGA_WORK_DIR/recovery/recover.sh" ] && sh -n "$MMGA_WORK_DIR/recovery/recover.sh" &&
+    pass "recovery kit written" || fail "recovery kit missing"
+cmp -s "$MMGA_WORK_DIR/recovery/dump.bin" "$T/oem.bin" && pass "recovery kit holds the OEM dump" ||
+    fail "recovery kit dump differs"
+mmga status > "$T/out.txt" 2>&1 && grep -q "Next step:.*prepare-stage1" "$T/out.txt" &&
+    pass "status points to prepare-stage1" || { cat "$T/out.txt"; fail "status after dump"; }
 
 # ------------------------------------------------------------- builds ------
 
@@ -202,7 +214,27 @@ expect_ok "build-stage2" mmga build-stage2
 
 # ------------------------------------------------------- stage1 refusals ---
 
+section "backup"
+expect_fail "flash-stage1 refuses without a verified backup" mmga_yes flash-stage1
+expect_fail "backup needs a directory" mmga backup
+mkdir -p "$T/usb"
+expect_ok "backup to a directory" mmga backup "$T/usb"
+bdir=$(ls -d "$T"/usb/mmga-backup-* | head -1)
+cmp -s "$bdir/oem/dump.bin" "$T/oem.bin" && cmp -s "$bdir/stage2.rom" "$MMGA_WORK_DIR/stage2.rom" &&
+    [ -x "$bdir/recovery/recover.sh" ] && pass "backup holds the dump, ROMs and recovery kit" ||
+    fail "backup contents"
+mmga status > "$T/out.txt" 2>&1 && grep -q "Next step:.*flash-stage1" "$T/out.txt" &&
+    pass "status points to flash-stage1" || { cat "$T/out.txt"; fail "status before flashing"; }
+
 section "flash-stage1 safety checks"
+set_machine "MacBookAir5,2" "Apple Inc." 1 15
+expect_fail "flash-stage1 refuses with a low battery" mmga_yes flash-stage1
+set_machine "MacBookAir5,2" "Apple Inc." 1 80 2
+expect_fail "flash-stage1 refuses after a resume from suspend" mmga_yes flash-stage1
+set_machine "MacBookAir5,2" "Apple Inc." 1 80 0 "none [integrity] confidentiality"
+expect_fail "flash-stage1 refuses under kernel lockdown" mmga_yes flash-stage1
+set_machine "MacBookAir5,2" "Apple Inc." 1
+MOCK_FLASHROM_VERSION=1.2.1 expect_fail "flash-stage1 refuses flashrom older than 1.3" mmga_yes flash-stage1
 set_ramcfg 3
 expect_fail "flash-stage1 refuses unsupported RAM" mmga_yes flash-stage1
 set_ramcfg 2
@@ -281,6 +313,8 @@ cmp -s <(used_regions "$T/chip-layout.txt") <(used_regions "$MMGA_DIR/layout-sta
 rv=$(byte_at "$MOCK_CHIP" $((0x100000 - 16)))
 [[ "$rv" == "e9" || "$rv" == "eb" ]] && pass "reset vector at the top of the stage1 bios region (0x$rv)" ||
     fail "no reset vector at 0xffff0 (0x$rv)"
+mmga status > "$T/out.txt" 2>&1 && grep -q "Next step:.*flash-stage2" "$T/out.txt" &&
+    pass "status points to power-cycling and flash-stage2" || { cat "$T/out.txt"; fail "status after stage 1"; }
 
 # What the PCH maps below 4 GiB with the new descriptor (bios region) must be
 # a valid coreboot image: cbfstool reads it from the chip.
@@ -342,6 +376,12 @@ for c in CONFIG_CONSOLE_SERIAL=y CONFIG_BOOTMEDIA_SMM_BWP=y CONFIG_LOCK_MANAGEME
 done
 
 # ------------------------------------------------------------ recovery -----
+
+section "recovery kit"
+echo YES | FLASHROM="$TESTS/mock/flashrom" sh "$MMGA_WORK_DIR/recovery/recover.sh" > "$T/out.txt" 2>&1 &&
+    cmp -s "$MOCK_CHIP" "$T/oem.bin" && pass "recover.sh restores the OEM firmware from coreboot" ||
+    { cat "$T/out.txt"; fail "recover.sh"; }
+expect_ok "flash-stage2 again" mmga_yes flash-stage2
 
 section "flash-oem"
 expect_ok "flash-oem" mmga_yes flash-oem

@@ -64,6 +64,25 @@ do the same manually.
   byte by byte after every step. It also injects failures: unsupported RAM,
   S3 locks, battery power, a damaged backup, a failed write, a silently
   corrupted write, flaky reads. See `.github/workflows/test.yml`.
+- **A verified backup is required.** `./mmga backup /path/to/usb` copies the
+  OEM dump, both ROMs, the recovery kit and the script to a USB drive and
+  compares every file. Neither flash action runs until a verified backup
+  of the current dump exists.
+- **Recovery kit.** `dump` writes `work/recovery/`: the OEM dump, its
+  checksum and layout, `recover.sh` (plain `sh`, needs only flashrom, works
+  from any live USB, picks the right regions for the running firmware and
+  verifies the result) and `RECOVERY.txt` with exact external-programmer
+  commands.
+- **More pre-flight checks.** mmga refuses to flash with a battery below 30%,
+  under kernel lockdown (Secure Boot), with flashrom older than 1.3, or
+  (for stage 1) after a resume from suspend since boot. It warns when
+  `work/` is on a filesystem that disappears at power off (live USB).
+- **Protected writes.** While flashing, mmga blocks suspend, shutdown, the
+  lid switch and the power key through `systemd-inhibit`, and ignores
+  Ctrl-C and terminal hang-ups between region writes.
+- **`status` and `prepare-all`.** `./mmga status` shows what is done and the
+  next step. `./mmga prepare-all` runs the RAM check, dump and both builds
+  in one go; nothing is flashed.
 - **`collect-info`.** `dump` also saves `lspci`, `dmidecode`, codec dumps,
   the VBT and ACPI tables from the Apple firmware into `work/oem/info`, which
   helps if something doesn't work under coreboot later.
@@ -333,6 +352,7 @@ setup actions:
        build-utils: build ifdtool, cbfstool and inteltool
          check-ram: check that the soldered RAM is supported
       collect-info: save hardware information (lspci, dmidecode, ...)
+            status: show progress and the next step
 
 preparation (all of it before flashing anything):
               dump: back up the flash chip (read twice and compared)
@@ -342,6 +362,8 @@ preparation (all of it before flashing anything):
       build-stage2: build the final ROM
      config-stage1,
      config-stage2: only write the coreboot config (for manual builds)
+       prepare-all: all of the above in one go (dump only if not done yet)
+        backup DIR: copy backups and ROMs to DIR (a USB drive) and verify them
 
 flashing:
       flash-stage1: flash the temporary ROM (from the Apple firmware)
@@ -438,10 +460,17 @@ $ ./mmga prepare-stage2
 $ ./mmga build-stage2
 ```
 
-**Copy the whole mmga directory (including `work/`) and the coreboot tree to
-a USB drive.** If the Linux you normally use doesn't boot with stage 1, you can
-then flash stage 2 from a live USB system (set the paths in `config.inc`
-accordingly).
+Back everything up to a USB drive. mmga won't flash without this:
+```
+$ ./mmga backup /media/$USER/USBDRIVE
+```
+It also contains `recovery/recover.sh`, which restores the original
+firmware from any Linux live system with flashrom. Copying the coreboot
+tree there as well lets you flash stage 2 from a live system if your usual
+Linux doesn't boot with stage 1.
+
+(`./mmga prepare-all` does the RAM check, dump and both builds in one go,
+and `./mmga status` tells you where you are at any time.)
 
 Make sure you did a **cold boot**, not a resume from suspend. Then flash it:
 ```

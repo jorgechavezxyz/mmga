@@ -53,6 +53,9 @@ def freg_lines(chip):
     return out
 
 args = sys.argv[1:]
+if args[:1] in (["--version"], ["-R"]):
+    print("flashrom v%s (mock) on Linux" % os.environ.get("MOCK_FLASHROM_VERSION", "1.4.0"))
+    sys.exit(0)
 opts = {"-i": []}
 i = 0
 while i < len(args):

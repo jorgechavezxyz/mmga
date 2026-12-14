@@ -15,6 +15,11 @@
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 # GNU General Public License for more details.
 
+if [ -z "${BASH_VERSINFO[0]}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+    echo "mmga needs bash 4 or newer (this is ${BASH_VERSION:-not bash})." >&2
+    exit 1
+fi
+
 set -eo pipefail
 trap 'onerror ${LINENO}' ERR
 
@@ -229,6 +234,15 @@ Refusing to continue. Set MMGA_SKIP_MODEL_CHECK=1 only if you know why."
         echowarn "kernel was not booted with iomem=relaxed; flashrom may fail to access the chip"
     fi
 
+    # Kernel lockdown (usually enabled by Secure Boot) blocks the direct
+    # hardware access flashrom and inteltool need.
+    local lockdown="$SYSROOT/sys/kernel/security/lockdown"
+    if [ -f "$lockdown" ] && ! grep -q '\[none\]' "$lockdown"; then
+        die "Kernel lockdown is active ($(cat "$lockdown")).
+flashrom and inteltool can't access the hardware. Boot a kernel without
+lockdown (e.g. with Secure Boot off) and try again."
+    fi
+
     if [[ "${1:-}" == "flash" ]]; then
         local ac found=0
         for ac in "$SYSROOT"/sys/class/power_supply/*/online; do
@@ -245,6 +259,52 @@ Refusing to continue. Set MMGA_SKIP_MODEL_CHECK=1 only if you know why."
         if [[ "$found" == "0" ]]; then
             echowarn "could not determine AC adapter state; make sure it's plugged in"
         fi
+
+        # In case the charger gets unplugged during the write.
+        local bat cap
+        for bat in "$SYSROOT"/sys/class/power_supply/*; do
+            [[ "$(cat "$bat/type" 2>/dev/null)" == "Battery" ]] || continue
+            cap=$(cat "$bat/capacity" 2>/dev/null || echo "")
+            [[ "$cap" =~ ^[0-9]+$ ]] || continue
+            if (( cap < 30 )); then
+                if [[ "${MMGA_ALLOW_LOW_BATTERY:-0}" == "1" ]]; then
+                    echowarn "battery at ${cap}% (allowed)"
+                else
+                    die "The battery is at ${cap}%. Charge it to at least 30% before flashing,
+in case the charger gets disconnected."
+                fi
+            fi
+        done
+    fi
+}
+
+# On the Apple firmware, the flash descriptor becomes write-protected after a
+# resume from S3, so stage 1 must be flashed after a cold boot.
+check_no_resume() {
+    local n
+    n=$(cat "$SYSROOT/sys/power/suspend_stats/success" 2>/dev/null || echo 0)
+    if [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )); then
+        if [[ "${MMGA_ALLOW_RESUMED:-0}" == "1" ]]; then
+            echowarn "the system resumed from suspend $n time(s) since boot (allowed)"
+        else
+            die "This system has resumed from suspend since it booted. The Apple
+firmware locks the flash descriptor after a resume. Shut down completely,
+power on again and don't suspend before flashing."
+        fi
+    fi
+}
+
+check_flashrom_version() {
+    local out v major minor
+    out=$("$FLASHROM" --version 2>&1 || true)
+    v=$(grep -oE '[0-9]+\.[0-9]+' <<< "$out" | head -1)
+    if [ -z "$v" ]; then
+        echowarn "could not determine the flashrom version"
+        return 0
+    fi
+    major=${v%%.*}; minor=${v#*.}
+    if (( major < 1 || (major == 1 && minor < 3) )); then
+        die "flashrom $v is too old; version 1.3 or newer is required."
     fi
 }
 
@@ -425,6 +485,37 @@ If this happens after a cold boot, DO NOT CONTINUE."
     echoinf "No write protection on the regions to be written."
 }
 
+INHIBIT_PID=
+
+# Keep the system from suspending or shutting down (lid switch, power key,
+# idle) while the flash chip is being written. Best effort: systemd only.
+inhibit_sleep() {
+    if ! command -v systemd-inhibit >/dev/null 2>&1; then
+        echowarn "systemd-inhibit not found: don't close the lid or let the laptop sleep!"
+        return 0
+    fi
+    sudo -n systemd-inhibit \
+        --what=sleep:shutdown:idle:handle-lid-switch:handle-power-key:handle-suspend-key:handle-hibernate-key \
+        --who=mmga --why="Writing the firmware flash chip" --mode=block \
+        sleep 86400 >/dev/null 2>&1 &
+    INHIBIT_PID=$!
+    sleep 1
+    if ! kill -0 "$INHIBIT_PID" 2>/dev/null; then
+        INHIBIT_PID=
+        echowarn "could not block suspend: don't close the lid or let the laptop sleep!"
+    else
+        echoinf "Suspend, shutdown and the lid switch are blocked while flashing."
+    fi
+}
+
+release_sleep() {
+    if [ -n "$INHIBIT_PID" ]; then
+        kill "$INHIBIT_PID" 2>/dev/null || true
+        INHIBIT_PID=
+    fi
+}
+trap release_sleep EXIT
+
 # $1: ROM file
 # $2: layout file
 flash() {
@@ -438,6 +529,12 @@ flash() {
     # Write the flash descriptor last: until it is replaced, the old layout
     # stays active, so a failure while writing me/bios is recoverable
     # without an external programmer more often than a broken descriptor.
+    inhibit_sleep
+    # Ctrl-C or a closed terminal must not stop mmga between region writes.
+    # (Ignored signals are normally inherited by flashrom too, but sudo may
+    # handle them itself, so don't rely on that.)
+    trap '' INT TERM HUP TSTP
+    echoinf "Writing. Don't press Ctrl-C, close the lid or power off until it's done."
     for m in $FLASH_REGIONS; do
         echotitle "Flashing $m..."
         if ! sudo "$FLASHROM" $FLASHROM_ARGS \
@@ -445,10 +542,12 @@ flash() {
             -w "$rom" -l "$layout" -i "$m" -N; then
             echoerr "Flashing $m FAILED."
             echoerr "DO NOT power off or reboot. Retry the same command; if it keeps"
-            echoerr "failing, restore the original firmware with \"./mmga flash-oem\"."
+            echoerr "failing, restore the original firmware with \"./mmga flash-oem\""
+            echoerr "or with work/recovery/recover.sh."
             exit 1
         fi
     done
+    trap - INT TERM HUP TSTP
 }
 
 # Read the whole chip back and compare it with what is expected.
@@ -879,6 +978,206 @@ collect_info() {
     return 0
 }
 
+# Write a self-contained recovery kit into $WORK_DIR/recovery: the OEM dump,
+# its layout and a POSIX sh script that restores it with flashrom, plus
+# instructions for external programmers. It works from any Linux live system
+# with flashrom; it needs neither this script nor the coreboot tree.
+write_recovery_kit() {
+    local r="$WORK_DIR/recovery"
+    verify_oem_dump
+    mkdir_new "$r"
+    cp "$WORK_DIR/oem/dump.bin" "$WORK_DIR/oem/dump.bin.sha256" "$r/"
+    cp "$WORK_DIR/oem/layout.txt" "$r/layout.txt"
+    cat > "$r/recover.sh" <<'EOF'
+#!/bin/sh
+# Restore the original Apple firmware with flashrom's internal programmer.
+# Usage: sh recover.sh      (FLASHROM=/path/to/flashrom to use another binary)
+set -e
+cd "$(dirname "$0")"
+FLASHROM="${FLASHROM:-flashrom}"
+ROOT="${MMGA_TEST_ROOT:-}"
+SUDO=
+[ "$(id -u)" -eq 0 ] || SUDO=sudo
+P="internal:laptop=force_I_want_a_brick"
+
+sha256sum -c dump.bin.sha256 || { echo "dump.bin is damaged, aborting."; exit 1; }
+
+if grep -qi coreboot "$ROOT/sys/class/dmi/id/bios_vendor" 2>/dev/null; then
+    echo "coreboot is running: the whole chip will be restored."
+    REGIONS="me bios fd"
+else
+    # The Apple firmware write-protects its bios region; mmga's stage 1
+    # only changes fd and me.
+    echo "The Apple firmware is running: the fd and me regions will be restored."
+    REGIONS="me fd"
+fi
+printf 'Type YES to write the original firmware back: '
+read -r ans || true
+[ "$ans" = "YES" ] || { echo "Exiting."; exit 1; }
+
+trap '' INT TERM HUP
+for r in $REGIONS; do
+    echo ">> writing $r"
+    $SUDO "$FLASHROM" -p "$P" -w dump.bin -l layout.txt -i "$r" -N || {
+        echo "Writing $r FAILED. Don't power off; run this script again."
+        exit 1
+    }
+done
+trap - INT TERM HUP
+
+echo ">> reading back"
+rm -f readback.bin
+$SUDO "$FLASHROM" -p "$P" -r readback.bin
+if cmp -s dump.bin readback.bin; then
+    rm -f readback.bin
+    echo "OK: the chip holds the original firmware. Shut down, then power on."
+else
+    echo "MISMATCH: the chip differs from dump.bin. Don't power off; run this script again."
+    exit 1
+fi
+EOF
+    chmod +x "$r/recover.sh"
+    cat > "$r/RECOVERY.txt" <<'EOF'
+mmga recovery kit
+=================
+
+dump.bin is the original firmware of this laptop (8 MiB). Keep this folder on
+a USB drive.
+
+1. The laptop still boots Linux (Apple firmware or coreboot)
+   Boot with the "iomem=relaxed" kernel parameter, then:
+       sh recover.sh
+   It checks dump.bin, writes it back with flashrom and verifies the chip.
+
+2. The laptop doesn't boot: external programmer
+   The MacBook Air 5,2 flash chip is a WSON-8 package (no clip). See
+   https://ch1p.io/coreboot-mba52-flashing/ for how to connect to it
+   (power the chip through U7930's 3v3). With the laptop's battery
+   disconnected, on the programmer's computer:
+
+   First read the chip twice and compare, to be sure the connection is good:
+       flashrom -p PROGRAMMER -r read1.bin
+       flashrom -p PROGRAMMER -r read2.bin
+       cmp read1.bin read2.bin
+   Then write and verify the original firmware:
+       flashrom -p PROGRAMMER -w dump.bin
+
+   PROGRAMMER is for example:
+       Raspberry Pi:   linux_spi:dev=/dev/spidev0.0,spispeed=4000
+       FT2232H board:  ft2232_spi:type=2232H,port=A,divisor=4
+       CH341A:         ch341a_spi   (only a 3.3V-modified one!)
+   If flashrom finds several chip definitions, add "-c CHIPNAME".
+EOF
+    echoinf "Recovery kit written to ${CBOL}$r${CRST}"
+}
+
+backup_marker() {
+    echo "$WORK_DIR/.backup"
+}
+
+# The backup is valid if it was made of the current OEM dump.
+backup_done() {
+    local m
+    m=$(backup_marker)
+    [ -f "$m" ] && [ -f "$WORK_DIR/oem/dump.bin.sha256" ] &&
+        [[ "$(sed -n 2p "$m")" == "$(cut -d' ' -f1 "$WORK_DIR/oem/dump.bin.sha256")" ]]
+}
+
+require_backup() {
+    if backup_done; then
+        echoinf "Backup found: $(sed -n 1p "$(backup_marker)")"
+        return 0
+    fi
+    if [[ "${MMGA_SKIP_BACKUP:-0}" == "1" ]]; then
+        echowarn "no verified backup of the OEM firmware (MMGA_SKIP_BACKUP=1)"
+        return 0
+    fi
+    die "There is no verified backup of the OEM firmware. Plug in a USB drive and
+run \"./mmga backup /path/to/usb\" first."
+}
+
+# $1: destination directory (ideally on a USB drive)
+do_backup() {
+    local base="$1"
+    [ -n "$base" ] || die "Usage: ./mmga backup /path/to/usb/drive"
+    [ -d "$base" ] || die "$base is not a directory"
+    verify_oem_dump
+    [ -f "$WORK_DIR/recovery/recover.sh" ] || write_recovery_kit
+
+    local dest item
+    dest="$base/mmga-backup-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$dest"
+    dest="$(cd "$dest" && pwd)"
+    if [[ "$(stat -c %d "$dest")" == "$(stat -c %d "$WORK_DIR")" ]]; then
+        echowarn "$base is on the same disk as $WORK_DIR. A USB drive is much safer."
+    fi
+
+    local items="oem recovery stage1 stage2 stage1-coreboot.rom stage2.rom config"
+    echotitle "Copying to $dest..."
+    for item in $items; do
+        if [ -e "$WORK_DIR/$item" ]; then
+            cp -a "$WORK_DIR/$item" "$dest/"
+        fi
+    done
+    cp -a "$DIR/mmga" "$DIR/layout-stage1.txt" "$DIR/layout-stage2.txt" "$dest/"
+    cp -a "${MMGA_CONFIG:-$DIR/config.inc}" "$dest/config.inc"
+    sync
+
+    echotitle "Verifying the copy..."
+    for item in $items; do
+        [ -e "$WORK_DIR/$item" ] || continue
+        diff -rq "$WORK_DIR/$item" "$dest/$item" >/dev/null ||
+            die "the copy of $item in $dest differs from the original"
+    done
+    (cd "$dest/oem" && sha256sum --quiet -c dump.bin.sha256) ||
+        die "the copied OEM dump fails its checksum"
+    (cd "$dest/recovery" && sha256sum --quiet -c dump.bin.sha256) ||
+        die "the recovery kit's dump fails its checksum"
+
+    printf '%s\n%s\n' "$dest" "$(cut -d' ' -f1 "$WORK_DIR/oem/dump.bin.sha256")" \
+        > "$(backup_marker)"
+    echoinf "Backup verified: ${CBOL}$dest${CRST}"
+    echo "Keep that drive safe. $dest/recovery/recover.sh restores the original firmware."
+}
+
+# Print where things stand and what to do next.
+show_status() {
+    local vendor next=""
+    vendor=$(bios_vendor)
+    # $1: label; $2: condition (shell code); $3: next step if not done
+    status_line() {
+        if eval "$2"; then
+            echo "  [x] $1"
+        else
+            echo "  [ ] $1"
+            [ -n "$next" ] || next="$3"
+        fi
+    }
+    echo "${CBOL}Model:${CRST}    $MODEL (this machine: $(cat "$SYSROOT/sys/class/dmi/id/product_name" 2>/dev/null || echo unknown))"
+    echo "${CBOL}Firmware:${CRST} ${vendor:-unknown}"
+    echo "${CBOL}Progress:${CRST}"
+    status_line "OEM firmware dumped" '[ -f "$WORK_DIR/oem/dump.bin" ]' "./mmga dump"
+    status_line "stage 1 built" '[ -f "$WORK_DIR/stage1-coreboot.rom" ]' \
+        "./mmga prepare-stage1 && ./mmga build-stage1"
+    status_line "stage 2 built" '[ -f "$WORK_DIR/stage2.rom" ]' \
+        "./mmga prepare-stage2 && ./mmga build-stage2"
+    status_line "verified backup on an external drive" 'backup_done' "./mmga backup /path/to/usb"
+    status_line "stage 1 flashed" '[ -f "$WORK_DIR/.flashed-stage1" ]' \
+        "make sure this was a cold boot, then ./mmga flash-stage1"
+    if [ -z "$next" ] && [ ! -f "$WORK_DIR/.flashed-stage2" ] &&
+       ! grep -qi coreboot <<< "$vendor"; then
+        next="shut down (don't reboot), power on, then ./mmga flash-stage2"
+    fi
+    status_line "stage 2 flashed" '[ -f "$WORK_DIR/.flashed-stage2" ]' "./mmga flash-stage2"
+    echo
+    if [ -n "$next" ]; then
+        echo "${CBOL}Next step:${CRST} $next"
+    else
+        echo "${CBOL}All steps done.${CRST} If you haven't yet, shut down (don't reboot) and power"
+        echo "on again, then go through \"Checks after flashing\" in the README."
+    fi
+}
+
 show_help() {
     echo "${CBOL}mmga $VERSION: Make MacBook Great Again!${CRST}
 
@@ -904,6 +1203,7 @@ ${CBOL}setup actions:${CRST}
        build-utils: build ifdtool, cbfstool and inteltool
          check-ram: check that the soldered RAM is supported
       collect-info: save hardware information (lspci, dmidecode, ...)
+            status: show progress and the next step
 
 ${CBOL}preparation (all of it before flashing anything):${CRST}
               dump: back up the flash chip (read twice and compared)
@@ -913,6 +1213,8 @@ ${CBOL}preparation (all of it before flashing anything):${CRST}
       build-stage2: build the final ROM
      config-stage1,
      config-stage2: only write the coreboot config (for manual builds)
+       prepare-all: all of the above in one go (dump only if not done yet)
+        backup DIR: copy backups and ROMs to DIR (a USB drive) and verify them
 
 ${CBOL}flashing:${CRST}
       flash-stage1: flash the temporary ROM (from the Apple firmware)
@@ -922,6 +1224,7 @@ ${CBOL}flashing:${CRST}
 }
 
 ACTION=
+ACTION_ARG=
 while test $# -gt 0; do
     case "$1" in
         -h|--help)
@@ -932,8 +1235,13 @@ while test $# -gt 0; do
             die "Unrecognized option $1"
             ;;
         *)
-            [ -z "$ACTION" ] || die "Only one action at a time"
-            ACTION="$1"
+            if [ -z "$ACTION" ]; then
+                ACTION="$1"
+            elif [[ "$ACTION" == "backup" && -z "$ACTION_ARG" ]]; then
+                ACTION_ARG="$1"
+            else
+                die "Only one action at a time"
+            fi
             shift
             ;;
     esac
@@ -1000,6 +1308,26 @@ case "$ACTION" in
         check_ram || exit 1
         ;;
 
+    status)
+        show_status
+        ;;
+
+    backup)
+        do_backup "$ACTION_ARG"
+        ;;
+
+    prepare-all)
+        check_machine
+        "$0" check-ram
+        [ -f "$WORK_DIR/oem/dump.bin" ] || "$0" dump
+        "$0" prepare-stage1
+        "$0" build-stage1
+        "$0" prepare-stage2
+        "$0" build-stage2
+        echo
+        echoinf "Everything is built. Next: plug in a USB drive and run \"./mmga backup /path/to/usb\"."
+        ;;
+
     collect-info)
         collect_info "$WORK_DIR/info-$(date +%Y%m%d-%H%M%S)"
         ;;
@@ -1016,6 +1344,12 @@ OEM firmware. Use your existing backup instead of dumping again."
             die "$WORK_DIR/oem already exists. It may be your only OEM backup, so it
 won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
         fi
+        fstype=$(stat -f -c %T "$WORK_DIR" 2>/dev/null || echo unknown)
+        case "$fstype" in
+            tmpfs|ramfs|overlayfs|overlay|squashfs|aufs)
+                echowarn "$WORK_DIR is on $fstype, which is usually lost at power off (live USB?)."
+                echowarn "Run \"./mmga backup /path/to/usb\" right after this." ;;
+        esac
         tmpdir="$WORK_DIR/oem.tmp"
         mkdir_new "$tmpdir"
 
@@ -1052,8 +1386,10 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
         echoinf "Successfully saved to ${CBOL}$WORK_DIR/oem/dump.bin${CRST}"
 
         collect_info "$WORK_DIR/oem/info" || true
+        write_recovery_kit
+        rm -f "$(backup_marker)"
         echo
-        echo "${CBOL}Copy $WORK_DIR/oem to an external drive now.${CRST}"
+        echo "${CBOL}Now back it up: ./mmga backup /path/to/usb${CRST}"
         ;;
 
     prepare-stage1)
@@ -1112,7 +1448,10 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
         if grep -qi coreboot <<< "$(bios_vendor)"; then
             die "This machine already runs coreboot. Stage 1 is flashed from the Apple firmware."
         fi
+        check_flashrom_version
+        check_no_resume
         verify_oem_dump
+        require_backup
 
         echotitle "Checking RAM configuration..."
         check_ram || die "Refusing to flash: unsupported RAM configuration."
@@ -1146,6 +1485,7 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
 
         flash "$WORK_DIR/stage1.rom" "$DIR/layout-stage1.txt"
         verify_readback "$WORK_DIR/stage1.rom" "$DIR/layout-stage1.txt" "$WORK_DIR/oem/dump.bin"
+        date > "$WORK_DIR/.flashed-stage1"
         echotitle "Done."
 
         echo
@@ -1189,6 +1529,9 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
             die "This machine isn't running coreboot. Stage 2 can only be flashed
 after stage 1 was flashed and the laptop was powered off and on."
         fi
+        check_flashrom_version
+        verify_oem_dump
+        require_backup
 
         echotitle "Checking RAM configuration..."
         check_ram || die "Refusing to flash: unsupported RAM configuration."
@@ -1199,6 +1542,7 @@ after stage 1 was flashed and the laptop was powered off and on."
 
         flash "$WORK_DIR/stage2.rom" "$(get_stage2_layout)"
         verify_readback "$WORK_DIR/stage2.rom" "$(get_stage2_layout)"
+        echo "pending-power-cycle" > "$WORK_DIR/.flashed-stage2"
         echotitle "Done."
 
         echo
@@ -1211,6 +1555,7 @@ after stage 1 was flashed and the laptop was powered off and on."
     flash-oem)
         check_machine flash
         validate_executable FLASHROM "$FLASHROM"
+        check_flashrom_version
         verify_oem_dump
 
         if ! grep -qi coreboot <<< "$(bios_vendor)"; then
@@ -1225,6 +1570,7 @@ after stage 1 was flashed and the laptop was powered off and on."
 
         flash "$WORK_DIR/oem/dump.bin" "$WORK_DIR/oem/layout.txt"
         verify_readback "$WORK_DIR/oem/dump.bin" "$WORK_DIR/oem/layout.txt" "$WORK_DIR/oem/dump.bin"
+        rm -f "$WORK_DIR/.flashed-stage1" "$WORK_DIR/.flashed-stage2"
         echotitle "Done."
 
         echo

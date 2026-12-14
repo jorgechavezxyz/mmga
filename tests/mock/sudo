@@ -1,2 +1,10 @@
 #!/bin/sh
+# Mock sudo: drop sudo's own options (e.g. -n), run the command.
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+    esac
+done
 exec "$@"
