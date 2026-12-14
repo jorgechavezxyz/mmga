@@ -825,8 +825,7 @@ verify_rom() {
     local cbfs f
     cbfs=$("$CBFSTOOL" "$rom" print -r COREBOOT 2>&1) || die "$rom: cbfstool can't read CBFS"
     for f in fallback/romstage fallback/ramstage \
-             fallback/payload config spd.bin cmos_layout.bin cmos.default \
-             cpu_microcode_blob.bin; do
+             fallback/payload config spd.bin cpu_microcode_blob.bin; do
         grep -q "^$f " <<< "$cbfs" || die "$rom: \"$f\" is missing from CBFS"
     done
     if [[ "$payload" == "grub" ]]; then
@@ -845,6 +844,13 @@ verify_rom() {
                 "CONFIG_USE_NATIVE_RAMINIT=y"; do
         grep -qxF "$want" "$tmp/config" || die "$rom: build config lacks $want"
     done
+    # Options from CMOS need its layout and defaults; with edk2 they're UEFI
+    # variables instead.
+    if grep -qx "CONFIG_USE_OPTION_TABLE=y" "$tmp/config"; then
+        for f in cmos_layout.bin cmos.default; do
+            grep -q "^$f " <<< "$cbfs" || die "$rom: \"$f\" is missing from CBFS"
+        done
+    fi
     if [[ "$payload" == "edk2" ]]; then
         # edk2 keeps its variables (boot order, Secure Boot keys, the setup
         # menu's options) in SMMSTORE; without it, nothing is saved.
