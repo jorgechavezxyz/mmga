@@ -1,0 +1,62 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n
+        run: for f in mmga tests/run-e2e.sh tests/mock/sudo tests/mock/inteltool ; do bash -n "$f"; done
+      - name: shellcheck
+        run: shellcheck -S warning -e SC1090,SC2086,SC2206,SC2207 mmga tests/run-e2e.sh
+
+  e2e:
+    # Same toolchain as coreboot 26.09 (GCC 15.2.0, binutils 2.46.1, iasl 20251212).
+    runs-on: ubuntu-latest
+    container:
+      image: coreboot/coreboot-sdk:2026-09-27_97eb3c4d52
+      options: --user root
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { payload: grub,    stage1: grub,    full_me: 0 }
+          - { payload: seabios, stage1: seabios, full_me: 0 }
+          - { payload: edk2,    stage1: seabios, full_me: 0 }
+          - { payload: grub,    stage1: grub,    full_me: 1 }
+    name: e2e (${{ matrix.stage1 }} -> ${{ matrix.payload }}, full ME ${{ matrix.full_me }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare
+        run: |
+          git config --global --add safe.directory '*'
+          git config --global user.name ci
+          git config --global user.email ci@localhost
+          command -v python3
+          if ! echo '#include <pci/pci.h>' | cc -E - >/dev/null 2>&1; then
+            apt-get update && apt-get install -y libpci-dev
+          fi
+      - name: Clone coreboot
+        run: git clone --filter=blob:none https://github.com/coreboot/coreboot.git "$RUNNER_TEMP/coreboot"
+      - name: Run end-to-end test
+        env:
+          COREBOOT_PATH: ${{ runner.temp }}/coreboot
+          STAGE2_USE_FULL_ME: ${{ matrix.full_me }}
+          MMGA_TEST_DIR: ${{ runner.temp }}/t
+        run: tests/run-e2e.sh "${{ matrix.payload }}" "${{ matrix.stage1 }}"
+      - name: Upload ROMs and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: roms-${{ matrix.stage1 }}-${{ matrix.payload }}-me${{ matrix.full_me }}
+          path: |
+            ${{ runner.temp }}/t/work/*.rom
+            ${{ runner.temp }}/t/work/config
+            ${{ runner.temp }}/t/*.txt
+            ${{ runner.temp }}/t/flashrom.log
+          if-no-files-found: ignore

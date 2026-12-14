@@ -30,6 +30,8 @@ do the same manually.
   - The duplicated AC/LID ACPI includes are gone.
   - It adds the `hyper_threading` CMOS option.
   - It applies the open review feedback on RAMCFG handling.
+  - It selects `NO_UART_ON_SUPERIO` like the other Apple ports, so no
+    time is wasted on a serial port that doesn't exist.
 - **RAM check before flashing.** If the soldered RAM is unsupported, coreboot
   halts during RAM init and the laptop won't boot. `flash-stage1` and
   `flash-stage2` now read the RAMCFG straps with `inteltool` and refuse to
@@ -45,6 +47,26 @@ do the same manually.
   are verified. The OEM dump is read twice and compared, and a sha256 is
   saved and checked before `flash-oem`. You get warnings without
   `iomem=relaxed` or on battery.
+- **Every ROM is verified before it is flashed.** The descriptor layout, the
+  ME region contents, the reset vector at the top of the BIOS region, the
+  FMAP/CBFS placement, the required CBFS files (romstage, ramstage, payload,
+  SPDs, CPU microcode, CMOS defaults) and the build configuration (right
+  board, flash regions left unlocked, no flash locking) are all checked.
+- **Every flash is read back and compared.** After writing, the whole chip is
+  read again; each written region must match the ROM, and everything that was
+  not supposed to be written must still match the OEM dump.
+- **Both ROMs are built before anything is flashed.** `flash-stage1` refuses
+  to run until stage 2 is built and verified, so that stage 2 can be flashed
+  from any Linux that stage 1 boots, without building anything there.
+- **Tested end to end in CI.** `tests/run-e2e.sh` runs the whole procedure
+  (fetch, dump, both builds, both flashes, restoring the OEM firmware) with
+  real coreboot builds against a simulated flash chip, and checks the chip
+  byte by byte after every step. It also injects failures: unsupported RAM,
+  S3 locks, battery power, a damaged backup, a failed write, a silently
+  corrupted write, flaky reads. See `.github/workflows/test.yml`.
+- **`collect-info`.** `dump` also saves `lspci`, `dmidecode`, codec dumps,
+  the VBT and ACPI tables from the Apple firmware into `work/oem/info`, which
+  helps if something doesn't work under coreboot later.
 - **edk2 (UEFI) payload** for stage 2 (`PAYLOAD=edk2`, MrChromebox's tree).
   Stage 1 must still use GRUB or SeaBIOS (`STAGE1_PAYLOAD`), because edk2
   doesn't fit in the stage 1 space.
@@ -59,6 +81,9 @@ do the same manually.
   - Unknown options were ignored.
   - It used `make` without `-j`.
   - It printed no hint when utilities weren't built (new `build-utils` action).
+  - `me_cleaner.py` was run directly, which fails on distributions without a
+    `python` command (most of them now); it's run with `python3`.
+  - A failed re-dump could replace the existing OEM backup.
 - **MacBook Pro 8,1 and 10,1 removed.** Their Gerrit changes haven't been
   ported to current coreboot. Use the original mmga with an old coreboot tree
   for those.
@@ -293,22 +318,21 @@ setup actions:
              fetch: check out coreboot $COREBOOT_TAG and apply board patches
        build-utils: build ifdtool, cbfstool and inteltool
          check-ram: check that the soldered RAM is supported
+      collect-info: save hardware information (lspci, dmidecode, ...)
 
-stage1 actions:
-              dump: dump flash content (read twice and compared)
+preparation (all of it before flashing anything):
+              dump: back up the flash chip (read twice and compared)
     prepare-stage1: patch IFD, neutralize and truncate ME
-     config-stage1: make coreboot config (for manual use)
-      build-stage1: make config and build ROM (for auto use)
-      flash-stage1: flash ROM
+      build-stage1: build the small temporary ROM
+    prepare-stage2: patch IFD for the final layout
+      build-stage2: build the final ROM
+     config-stage1,
+     config-stage2: only write the coreboot config (for manual builds)
 
-stage2 actions:
-    prepare-stage2: patch IFD if needed
-     config-stage2: make coreboot config (for manual use)
-      build-stage2: make config and build ROM (for auto use)
-      flash-stage2: flash ROM
-
-other actions:
-         flash-oem: flash OEM firmware back
+flashing:
+      flash-stage1: flash the temporary ROM (from the Apple firmware)
+      flash-stage2: flash the final ROM (from stage1 coreboot)
+         flash-oem: flash the OEM firmware back (from coreboot)
 ```
 
 ### Warning
@@ -362,6 +386,7 @@ Get coreboot, check out the right release with the board patches, and build
 the utilities and toolchain. You must have gnat installed:
 ```
 $ git clone https://review.coreboot.org/coreboot.git
+$ # set COREBOOT_PATH in config.inc to that directory, then:
 $ ./mmga fetch
 $ ./mmga build-utils
 $ cd $COREBOOT_PATH && make crossgcc-i386 CPUS=$(nproc) && make iasl
@@ -393,6 +418,17 @@ $ ./mmga build-stage1
 `build-stage1`. It writes `work/config`, which you can copy to
 `$COREBOOT_PATH/.config`, adjust and build yourself.)
 
+Now prepare and build stage 2 as well, **before flashing anything**:
+```
+$ ./mmga prepare-stage2
+$ ./mmga build-stage2
+```
+
+**Copy the whole mmga directory (including `work/`) and the coreboot tree to
+a USB drive.** If the Linux you normally use doesn't boot with stage 1, you can
+then flash stage 2 from a live USB system (set the paths in `config.inc`
+accordingly).
+
 Make sure you did a **cold boot**, not a resume from suspend. Then flash it:
 ```
 $ ./mmga flash-stage1
@@ -404,18 +440,8 @@ it back on.
 
 #### stage2
 
-Booted into stage 1 coreboot, make a patched flash descriptor for the next
-flash:
-```
-$ ./mmga prepare-stage2
-```
-
-Create the new coreboot config and build the ROM:
-```
-$ ./mmga build-stage2
-```
-
-Flash it:
+Booted into stage 1 coreboot (with `iomem=relaxed` on the kernel command
+line again), flash the stage 2 ROM you built earlier:
 ```
 $ ./mmga flash-stage2
 ```

@@ -1,4 +1,4 @@
-From cc9a908131cecf3e94467264b2c576b80737854d Mon Sep 17 00:00:00 2001
+From 2f670698408757b7683341fe1c796881b566e4b5 Mon Sep 17 00:00:00 2001
 From: mmga <mmga@localhost>
 Date: Mon, 14 Dec 2026 09:01:33 -0800
 Subject: [PATCH 2/2] mb/apple/macbookair5_2: Port to coreboot 26.09
@@ -13,15 +13,30 @@ Bring CB:32604 patch set 42 up to date with upstream API changes:
   the redundant cpu_cluster, use LPC_IO() for gen*_dec.
 - acpi/ec.asl: ac.asl and lid.asl are now included by ec/apple.
 - cmos: add hyper_threading option at bit 428 (as on lenovo/x230).
+- Kconfig: select NO_UART_ON_SUPERIO like the other Apple ports; the
+  MacBook Air has no serial port.
 ---
+ src/mainboard/apple/macbookair5_2/Kconfig     |  1 +
  src/mainboard/apple/macbookair5_2/acpi/ec.asl |  2 -
  .../apple/macbookair5_2/cmos.default          |  1 +
  src/mainboard/apple/macbookair5_2/cmos.layout |  3 ++
  .../apple/macbookair5_2/devicetree.cb         | 42 +++++++++----------
  .../apple/macbookair5_2/early_init.c          | 40 ++++++++----------
  src/mainboard/apple/macbookair5_2/hda_verb.c  | 33 ++++++++++-----
- 6 files changed, 63 insertions(+), 58 deletions(-)
+ 7 files changed, 64 insertions(+), 58 deletions(-)
 
+diff --git a/src/mainboard/apple/macbookair5_2/Kconfig b/src/mainboard/apple/macbookair5_2/Kconfig
+index 321f766f44..f60643cc83 100644
+--- a/src/mainboard/apple/macbookair5_2/Kconfig
++++ b/src/mainboard/apple/macbookair5_2/Kconfig
+@@ -13,6 +13,7 @@ config BOARD_SPECIFIC_OPTIONS
+ 	select INTEL_INT15
+ 	select MAINBOARD_HAS_LIBGFXINIT
+ 	select NORTHBRIDGE_INTEL_SANDYBRIDGE
++	select NO_UART_ON_SUPERIO
+ 	select SERIRQ_CONTINUOUS_MODE
+ 	select SOUTHBRIDGE_INTEL_C216
+ 	select SYSTEM_TYPE_LAPTOP
 diff --git a/src/mainboard/apple/macbookair5_2/acpi/ec.asl b/src/mainboard/apple/macbookair5_2/acpi/ec.asl
 index 75f766bdb9..1265856fc3 100644
 --- a/src/mainboard/apple/macbookair5_2/acpi/ec.asl

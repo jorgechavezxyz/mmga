@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Stateful flashrom mock for the mmga test suite.
+
+Environment:
+  MOCK_CHIP          8 MiB file holding the chip contents (required)
+  MOCK_PROTECT       file with lines "START-END read-only|locked" (hex) that
+                     the "firmware" has write-protected (PRx registers)
+  MOCK_LOG           file each write/read is logged to
+  MOCK_FAIL_REGION   region name whose write fails half-way
+  MOCK_CORRUPT_REGION region name whose write "succeeds" but stores garbage
+  MOCK_FLAKY_READ    if set, every second read returns a corrupted image
+"""
+import os, re, sys
+
+SIZE = 8 << 20
+chip_path = os.environ["MOCK_CHIP"]
+log_path = os.environ.get("MOCK_LOG")
+
+def log(msg):
+    if log_path:
+        with open(log_path, "a") as f:
+            f.write(msg + "\n")
+
+def protections():
+    prots = []
+    p = os.environ.get("MOCK_PROTECT")
+    if p and os.path.exists(p):
+        for line in open(p):
+            m = re.match(r"\s*(0x[0-9a-f]+)-(0x[0-9a-f]+)\s+(\S+)", line)
+            if m:
+                prots.append((int(m.group(1), 16), int(m.group(2), 16), m.group(3)))
+    return prots
+
+def parse_layout(path):
+    regions = {}
+    for line in open(path):
+        m = re.match(r"\s*([0-9a-fA-F]+):([0-9a-fA-F]+)\s+(\S+)", line)
+        if m:
+            regions[m.group(3)] = (int(m.group(1), 16), int(m.group(2), 16))
+    return regions
+
+def freg_lines(chip):
+    out = []
+    names = ["Flash Descriptor", "BIOS", "Management Engine", "Gigabit Ethernet", "Platform Data"]
+    frba = ((int.from_bytes(chip[0x14:0x18], "little") >> 16) & 0xff) << 4
+    for i, name in enumerate(names):
+        r = int.from_bytes(chip[frba + 4 * i:frba + 4 * i + 4], "little")
+        base = (r & 0x7fff) << 12
+        limit = (((r >> 16) & 0x7fff) << 12) | 0xfff
+        if base > limit:
+            continue
+        out.append("FREG%d: %s region (0x%08x-0x%08x) is read-write." % (i, name, base, limit))
+    return out
+
+args = sys.argv[1:]
+opts = {"-i": []}
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("-p", "-r", "-w", "-l", "-c"):
+        opts[a] = args[i + 1]
+        i += 2
+    elif a == "-i":
+        opts["-i"].append(args[i + 1])
+        i += 2
+    else:
+        opts[a] = True
+        i += 1
+
+if not opts.get("-p", "").startswith("internal"):
+    print("mock flashrom: only -p internal is supported", file=sys.stderr)
+    sys.exit(1)
+
+with open(chip_path, "rb") as f:
+    chip = bytearray(f.read())
+assert len(chip) == SIZE
+
+print("flashrom v1.4.0 (mock) on Linux")
+print("Found chipset \"Intel QS77\".")
+print("Enabling flash write... ")
+for l in freg_lines(chip):
+    print(l)
+for n, (s, e, kind) in enumerate(protections()):
+    print("PR%d: Warning: 0x%08x-0x%08x is %s." % (n, s, e, kind))
+print("Found Macronix flash chip \"MX25L6406E/MX25L6408E\" (8192 kB, SPI) mapped at physical address 0x00000000ff800000.")
+
+if "-r" in opts:
+    data = bytes(chip)
+    count_file = chip_path + ".reads"
+    n = int(open(count_file).read()) if os.path.exists(count_file) else 0
+    open(count_file, "w").write(str(n + 1))
+    if os.environ.get("MOCK_FLAKY_READ") and n % 2 == 1:
+        data = bytearray(data)
+        data[0x123456] ^= 0xff
+        data = bytes(data)
+    with open(opts["-r"], "wb") as f:
+        f.write(data)
+    log("read")
+    print("Reading flash... done.")
+    sys.exit(0)
+
+if "-w" in opts:
+    with open(opts["-w"], "rb") as f:
+        rom = f.read()
+    if len(rom) != SIZE:
+        print("Error: Image size (%d B) doesn't match the expected size (%d B)!" % (len(rom), SIZE))
+        sys.exit(1)
+    if "-l" not in opts or not opts["-i"]:
+        print("mock flashrom: refusing a full-chip write in tests", file=sys.stderr)
+        sys.exit(1)
+    layout = parse_layout(opts["-l"])
+    for name in opts["-i"]:
+        if name not in layout:
+            print("Error: No region matching \"%s\" found layout file." % name)
+            sys.exit(1)
+        s, e = layout[name]
+        for ps, pe, kind in protections():
+            if ps <= e and pe >= s:
+                print("Transaction error between offset 0x%06x and 0x%06x" % (max(s, ps), min(e, pe)))
+                log("write-failed %s" % name)
+                print("FAILED!")
+                sys.exit(1)
+        if os.environ.get("MOCK_FAIL_REGION") == name:
+            mid = s + (e - s + 1) // 2
+            chip[s:mid] = rom[s:mid]
+            chip[mid:e + 1] = b"\xff" * (e + 1 - mid)
+            with open(chip_path, "wb") as f:
+                f.write(chip)
+            log("write-failed %s" % name)
+            print("Erase/write failed. FAILED!")
+            sys.exit(1)
+        if os.environ.get("MOCK_CORRUPT_REGION") == name:
+            chip[s:e + 1] = bytes((b ^ 0x5a) for b in rom[s:e + 1])
+        else:
+            chip[s:e + 1] = rom[s:e + 1]
+        log("write %s" % name)
+    with open(chip_path, "wb") as f:
+        f.write(chip)
+    print("Erasing and writing flash chip... Erase/write done.")
+    sys.exit(0)
+
+sys.exit(0)
