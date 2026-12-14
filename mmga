@@ -906,10 +906,25 @@ build_utils() {
     done
 }
 
+# GRUB is built from source with autotools and fails late (after minutes of
+# building) without autoconf-archive. Warn early.
+# $1: payload
+check_payload_deps() {
+    [[ "$1" == "grub" ]] || return 0
+    [ -f "$WORK_DIR/grub.elf" ] && return 0
+    local acdir
+    acdir=$(aclocal --print-ac-dir 2>/dev/null || true)
+    if [ -z "$acdir" ] || [ ! -f "$acdir/ax_check_link_flag.m4" ]; then
+        echowarn "autoconf-archive doesn't seem to be installed; building GRUB will fail."
+        echowarn "On Debian/Ubuntu: apt install autoconf automake autoconf-archive autopoint"
+    fi
+}
+
 # $1: payload
 build_coreboot() {
     validate_coreboot_tree
     validate_toolchain
+    check_payload_deps "$1"
 
     (
         cd "$COREBOOT_PATH"

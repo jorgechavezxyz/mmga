@@ -38,9 +38,8 @@ jobs:
           git config --global user.name ci
           git config --global user.email ci@localhost
           command -v python3
-          if ! echo '#include <pci/pci.h>' | cc -E - >/dev/null 2>&1; then
-            apt-get update && apt-get install -y libpci-dev
-          fi
+          # GRUB 2.14 needs autoconf-archive, which the SDK image lacks.
+          apt-get update && apt-get install -y autoconf-archive libpci-dev
       - name: Clone coreboot
         run: git clone --filter=blob:none https://github.com/coreboot/coreboot.git "$RUNNER_TEMP/coreboot"
       - name: Run end-to-end test

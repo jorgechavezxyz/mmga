@@ -212,7 +212,7 @@ laptop that doesn't boot.
 
     If you plan to use GRUB2 as a payload:
     ```
-    # apt install libfreetype-dev unifont autoconf automake gettext
+    # apt install libfreetype-dev unifont autoconf automake autoconf-archive autopoint gettext
     ```
 
     If you plan to use edk2 as a payload:
