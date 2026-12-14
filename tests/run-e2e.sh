@@ -166,6 +166,11 @@ for r in 3 5 6 8 11 13 15; do
     set_ramcfg $r
     expect_fail "RAMCFG=$r is rejected" mmga check-ram
 done
+# Real data: a MacBook Air 5,2 with 4 GB Elpida RAM (coreboot mailing list,
+# Nov 2025), from an inteltool that names the register GPIO_LVL3. Its straps
+# read RAMCFG=1, which the port supports.
+MOCK_LVL3_NAME=GPIO_LVL3 MOCK_GP_LVL3=$((0x00000f80)) expect_ok "real Elpida machine (GPIO_LVL3=0xf80) is accepted" mmga check-ram
+grep -q "^RAMCFG=1 " "$T/out.txt" && pass "real Elpida machine decodes to RAMCFG=1" || fail "Elpida decode: $(grep RAMCFG "$T/out.txt")"
 set_ramcfg 2
 
 # --------------------------------------------------------------- dump ------
@@ -187,6 +192,9 @@ section "build stage 1 and stage 2"
 expect_fail "build-stage1 before prepare-stage1" mmga build-stage1
 expect_ok "prepare-stage1" mmga prepare-stage1
 expect_ok "build-stage1" mmga build-stage1
+# A VBT saved from the Apple firmware must end up in stage 2.
+mkdir -p "$MMGA_WORK_DIR/oem/info"
+{ printf '$VBT IVYBRIDGE        '; head -c 6000 /dev/urandom; } > "$MMGA_WORK_DIR/oem/info/i915_vbt.bin"
 expect_ok "prepare-stage2" mmga prepare-stage2
 expect_ok "build-stage2" mmga build-stage2
 "$CBFSTOOL" "$MMGA_WORK_DIR/stage2.rom" print | tee "$T/stage2-cbfs.txt"
@@ -318,6 +326,7 @@ cmp -s <(used_regions "$T/chip-layout.txt") <(used_regions "$stage2_layout") &&
 rv=$(byte_at "$MOCK_CHIP" $((0x800000 - 16)))
 [[ "$rv" == "e9" || "$rv" == "eb" ]] && pass "reset vector at 0x7ffff0 (0x$rv)" || fail "no reset vector (0x$rv)"
 "$CBFSTOOL" "$MOCK_CHIP" print > /dev/null && pass "cbfstool can read the final chip" || fail "final CBFS"
+"$CBFSTOOL" "$MOCK_CHIP" print | grep -q "^vbt.bin " && pass "final ROM has the Apple VBT" || fail "vbt.bin missing"
 "$CBFSTOOL" "$MOCK_CHIP" extract -n config -f "$T/config" > /dev/null
 for c in CONFIG_BOARD_APPLE_MACBOOKAIR5_2=y CONFIG_USE_NATIVE_RAMINIT=y CONFIG_UNLOCK_FLASH_REGIONS=y \
          CONFIG_NO_UART_ON_SUPERIO=y CONFIG_MAINBOARD_USE_LIBGFXINIT=y CONFIG_HAVE_ACPI_RESUME=y; do

@@ -76,7 +76,7 @@ declare -A MODEL_RAMCFG_GPIOS=(
 # RAMCFG -> name, as Apple calls it. Index = RAMCFG.
 declare -A MODEL_RAMCFG_NAMES=(
     [macbookair4_2]="2g_hynix - 4g_hynix - 2g_samsung - 4g_samsung - 2g_micron - - - - - 4g_elpida"
-    [macbookair5_2]="4g_hynix 4g_micron 4g_samsung_or_8g_hynix - 4g_samsung_or_8g_hynix - 8g_samsung - - - - - 4g_elpida - 8g_elpida"
+    [macbookair5_2]="4g_hynix 4g_micron_or_4g_elpida 4g_samsung_or_8g_hynix - 4g_samsung_or_8g_hynix - 8g_samsung"
 )
 
 onerror() {
@@ -626,6 +626,9 @@ verify_rom() {
     if [[ "$payload" == "grub" ]]; then
         grep -q "^etc/grub.cfg " <<< "$cbfs" || die "$rom: etc/grub.cfg is missing"
     fi
+    if [[ "$size" == "$FLASH_SIZE" ]] && [ -n "$(get_vbt)" ]; then
+        grep -q "^vbt.bin " <<< "$cbfs" || die "$rom: vbt.bin is missing"
+    fi
 
     # The build configuration must be the one we expect.
     "$CBFSTOOL" "$rom" extract -r COREBOOT -n config -f "$tmp/config" >/dev/null ||
@@ -763,9 +766,27 @@ prepare_config_stage2() {
         # use neutered ME from stage1
         echo "CONFIG_ME_BIN_PATH=\"$WORK_DIR/stage1/flashregion_2_intel_me.bin\"" >> "$file"
     fi
+    local vbt
+    vbt=$(get_vbt)
+    if [ -n "$vbt" ]; then
+        echoinf "Adding the VBT saved from the Apple firmware ($vbt)."
+        echo "CONFIG_INTEL_GMA_ADD_VBT=y" >> "$file"
+        echo "CONFIG_INTEL_GMA_VBT_FILE=\"$vbt\"" >> "$file"
+    fi
     echo "CONFIG_COREBOOT_ROMSIZE_KB_8192=y" >> "$file"
     echo "CONFIG_CBFS_SIZE=0x500000" >> "$file"
     config_write_payload "$file" "$PAYLOAD"
+}
+
+# Print the path of the VBT saved from the Apple firmware by "dump", if any.
+# The VBT (Video BIOS Table) describes the panel and backlight; coreboot
+# passes it to the OS in the IGD OpRegion. The Windows Intel driver relies on
+# it, and Linux uses it for panel and backlight details.
+get_vbt() {
+    local vbt="$WORK_DIR/oem/info/i915_vbt.bin"
+    [[ "${MMGA_NO_VBT:-0}" == "1" ]] && return 0
+    [ -s "$vbt" ] && [[ "$(head -c 4 "$vbt")" == '$VBT' ]] && echo "$vbt"
+    return 0
 }
 
 # $1: payload
@@ -844,7 +865,12 @@ collect_info() {
     for c in "$SYSROOT"/proc/asound/card*/codec#*; do
         [ -f "$c" ] && cat "$c" > "$out/$(echo "${c#"$SYSROOT"/proc/asound/}" | tr '/#' '__').txt" 2>&1
     done
-    sudo cat /sys/kernel/debug/dri/0/i915_vbt > "$out/i915_vbt.bin" 2>/dev/null || rm -f "$out/i915_vbt.bin"
+    sudo mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+    local d
+    for d in /sys/kernel/debug/dri/*/i915_vbt; do
+        sudo cat "$d" > "$out/i915_vbt.bin" 2>/dev/null && [ -s "$out/i915_vbt.bin" ] && break
+        rm -f "$out/i915_vbt.bin"
+    done
     if command -v acpidump >/dev/null; then
         sudo acpidump > "$out/acpidump.txt" 2>&1 || true
     fi

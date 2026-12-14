@@ -90,6 +90,9 @@ do the same manually.
     regions, the only ones stage 1 writes.
   - If flashrom can't enable flash writes at all (BIOS lock / SMM
     protection), mmga now stops before trying.
+  - The RAM table labelled RAMCFG 11 and 13 as Elpida. A real 4 GB Elpida
+    machine reads RAMCFG 1 (supported, shares the Micron/Hynix SPD), so the
+    labels now only name what has been confirmed.
   - grub.cfg no longer sets up a serial console the MacBook doesn't have,
     and doesn't fail on a missing background image or font.
 - **MacBook Pro 8,1 and 10,1 removed.** Their Gerrit changes haven't been
@@ -461,6 +464,27 @@ If there were no errors, power off the machine again, wait a few seconds and
 power it on.
 
 ## FAQ
+
+**Can I run Windows?**
+
+Probably, but nobody has reported it on a MacBook Air 5,2 yet. What is known:
+
+- Use `PAYLOAD=edk2` (UEFI). On the ThinkPad W530 (same Ivy Bridge
+  platform), Windows 10/11 boots with edk2 and libgfxinit at default
+  settings, while Windows on SeaBIOS crashes with "ACPI BIOS ERROR"
+  ([ticket #549](https://ticket.coreboot.org/issues/549)).
+- Write the installer USB with Microsoft's Media Creation Tool, or an
+  older Rufus (4.5's UEFI-NTFS driver broke booting on edk2 at the time).
+- Windows 11 officially needs TPM 2.0 and a newer CPU. This MacBook has no
+  TPM, so the checks have to be bypassed (Rufus can do that); Windows 10
+  installs without that.
+- coreboot reports the machine as "Apple Inc." / "MacBookAir5,2" and keeps
+  Apple's PCI and codec subsystem IDs, so Apple's Boot Camp drivers
+  (trackpad, keyboard backlight, Wi-Fi, audio) should install and bind.
+- The Intel graphics driver uses the VBT. `dump` tries to save the Apple
+  firmware's VBT (`work/oem/info/i915_vbt.bin`, needs the i915 driver and
+  debugfs), and `build-stage2` adds it to the ROM if it was found.
+- Headphone audio has the same known problem as on Linux.
 
 **My device is not listed, will it work?**
 

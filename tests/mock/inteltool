@@ -6,7 +6,7 @@ case "$1" in
     echo ""
     echo "gpiobase+0x0000: 0x3d7e3ec1 (GPIO_USE_SEL)"
     echo "gpiobase+0x000c: 0xe2dd7c3f (GP_LVL)"
-    printf 'gpiobase+0x0048: 0x%08x (GP_LVL3)\n' "${MOCK_GP_LVL3:-0}"
+    printf 'gpiobase+0x0048: 0x%08x (%s)\n' "${MOCK_GP_LVL3:-0}" "${MOCK_LVL3_NAME:-GP_LVL3}"
     ;;
 -m) echo "MCHBAR = 0xfed10000 (MEM)" ;;
 *) exit 1 ;;
