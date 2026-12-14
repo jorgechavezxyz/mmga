@@ -1,0 +1,91 @@
+From 03ca4f2af578bdd8e7171b3712be2f6bde95d01b Mon Sep 17 00:00:00 2001
+From: Jorge Chavez <jorgechavezxyz@Jorges-MacBook-Pro.local>
+Date: Mon, 14 Dec 2026 14:18:48 -0800
+Subject: [PATCH 2/2] mb/apple/macbookair5_2: Add a CFR setup menu
+
+With edk2 and SMMSTORE, show Hyper-Threading, bi-directional PROCHOT#,
+IGD UMA size and the power-loss behaviour in the firmware setup.
+
+---
+ src/mainboard/apple/macbookair5_2/Kconfig     |  1 +
+ src/mainboard/apple/macbookair5_2/Makefile.mk |  1 +
+ src/mainboard/apple/macbookair5_2/cfr.c       | 44 +++++++++++++++++++
+ 3 files changed, 46 insertions(+)
+ create mode 100644 src/mainboard/apple/macbookair5_2/cfr.c
+
+diff --git a/src/mainboard/apple/macbookair5_2/Kconfig b/src/mainboard/apple/macbookair5_2/Kconfig
+index f60643cc83..ec5361cd91 100644
+--- a/src/mainboard/apple/macbookair5_2/Kconfig
++++ b/src/mainboard/apple/macbookair5_2/Kconfig
+@@ -3,6 +3,7 @@ if BOARD_APPLE_MACBOOKAIR5_2
+ config BOARD_SPECIFIC_OPTIONS
+ 	def_bool y
+ 	select BOARD_ROMSIZE_KB_8192
++	select DRIVERS_OPTION_CFR_ENABLED if PAYLOAD_EDK2 && SMMSTORE
+ 	select EC_ACPI
+ 	select GFX_GMA_PANEL_1_ON_EDP
+ 	select HAVE_ACPI_RESUME
+diff --git a/src/mainboard/apple/macbookair5_2/Makefile.mk b/src/mainboard/apple/macbookair5_2/Makefile.mk
+index db46136943..c853eaea6f 100644
+--- a/src/mainboard/apple/macbookair5_2/Makefile.mk
++++ b/src/mainboard/apple/macbookair5_2/Makefile.mk
+@@ -7,5 +7,6 @@ romstage-y += gpio.c
+ romstage-y += early_init.c
+ 
+ ramstage-$(CONFIG_MAINBOARD_USE_LIBGFXINIT) += gma-mainboard.ads
++ramstage-$(CONFIG_DRIVERS_OPTION_CFR) += cfr.c
+ 
+ subdirs-y += spd
+diff --git a/src/mainboard/apple/macbookair5_2/cfr.c b/src/mainboard/apple/macbookair5_2/cfr.c
+new file mode 100644
+index 0000000000..e7a6436ed1
+--- /dev/null
++++ b/src/mainboard/apple/macbookair5_2/cfr.c
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <boot/coreboot_tables.h>
++#include <cpu/intel/model_206ax/cfr.h>
++#include <drivers/option/cfr_frontend.h>
++#include <northbridge/intel/sandybridge/cfr.h>
++#include <southbridge/intel/bd82x6x/cfr.h>
++
++static struct sm_obj_form processor = {
++	.ui_name = "Processor",
++	.obj_list = (const struct sm_object *[]) {
++		&hyper_threading,
++		&bd_prochot,
++		NULL
++	},
++};
++
++static struct sm_obj_form graphics = {
++	.ui_name = "Graphics",
++	.obj_list = (const struct sm_object *[]) {
++		&gfx_uma_size,
++		NULL
++	},
++};
++
++static struct sm_obj_form power = {
++	.ui_name = "Power",
++	.obj_list = (const struct sm_object *[]) {
++		&power_on_after_fail,
++		NULL
++	},
++};
++
++static struct sm_obj_form *sm_root[] = {
++	&processor,
++	&graphics,
++	&power,
++	NULL
++};
++
++void mb_cfr_setup_menu(struct lb_cfr *cfr_root)
++{
++	cfr_write_setup_menu(cfr_root, sm_root);
++}
+-- 
+2.54.0 (Apple Git-157)
+

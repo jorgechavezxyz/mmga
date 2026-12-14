@@ -1,0 +1,62 @@
+From a07846c2f21f7291f325002d6416188c928b87d1 Mon Sep 17 00:00:00 2001
+From: Jorge Chavez <jorgechavezxyz@Jorges-MacBook-Pro.local>
+Date: Mon, 14 Dec 2026 14:18:48 -0800
+Subject: [PATCH 1/2] cpu/intel/model_206ax: Make bi-directional PROCHOT# an
+ option
+
+Add a 'bd_prochot' option (default: enabled, as before) so boards can
+let the user turn it off, e.g. laptops whose EC throttles the CPU to its
+lowest frequency when the battery is missing.
+
+---
+ src/cpu/intel/model_206ax/cfr.h              | 11 +++++++++++
+ src/cpu/intel/model_206ax/model_206ax_init.c |  6 +++++-
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/cpu/intel/model_206ax/cfr.h b/src/cpu/intel/model_206ax/cfr.h
+index f00f5d5d47..cbefa242af 100644
+--- a/src/cpu/intel/model_206ax/cfr.h
++++ b/src/cpu/intel/model_206ax/cfr.h
+@@ -13,4 +13,15 @@ static const struct sm_object hyper_threading = SM_DECLARE_BOOL({
+ 	.default_value	= true,
+ });
+ 
++/* Bi-directional PROCHOT# */
++static const struct sm_object bd_prochot = SM_DECLARE_BOOL({
++	.opt_name	= "bd_prochot",
++	.ui_name	= "Bi-directional PROCHOT#",
++	.ui_helptext	= "Let the platform (EC/SMC) throttle the CPU by asserting PROCHOT#."
++			  " Disabling it can stop throttling when the platform requests it,"
++			  " e.g. with no battery, but the platform can then no longer protect"
++			  " its power supply. The CPU's own thermal protection stays active.",
++	.default_value	= true,
++});
++
+ #endif /* _CPU_INTEL_MODEL_206AX_CFR_H_ */
+diff --git a/src/cpu/intel/model_206ax/model_206ax_init.c b/src/cpu/intel/model_206ax/model_206ax_init.c
+index 2778124c9b..9e1e9e783f 100644
+--- a/src/cpu/intel/model_206ax/model_206ax_init.c
++++ b/src/cpu/intel/model_206ax/model_206ax_init.c
+@@ -16,6 +16,7 @@
+ #include "chip.h"
+ #include <cpu/intel/smm_reloc.h>
+ #include <cpu/intel/common/common.h>
++#include <option.h>
+ #include <smbios.h>
+ #include <smp/node.h>
+ #include <static.h>
+@@ -223,7 +224,10 @@ static void configure_c_states(struct device *dev)
+ 		msr = rdmsr(MSR_POWER_CTL);
+ 		msr.lo |= (1 << 18);	// Enable Energy Perf Bias MSR 0x1b0
+ 		msr.lo |= (1 << 1);	// C1E Enable
+-		msr.lo |= (1 << 0);	// Bi-directional PROCHOT#
++		if (get_uint_option("bd_prochot", 1))
++			msr.lo |= (1 << 0);	// Bi-directional PROCHOT#
++		else
++			msr.lo &= ~(1 << 0);
+ 		wrmsr(MSR_POWER_CTL, msr);
+ 
+ 		/* C3 Interrupt Response Time Limit */
+-- 
+2.54.0 (Apple Git-157)
+

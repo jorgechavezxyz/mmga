@@ -8,6 +8,10 @@ PAYLOAD=grub
 # able to boot the Linux system you'll use to run stage2. edk2 doesn't fit.
 STAGE1_PAYLOAD=grub
 
+# Boot logo for the edk2 payload: an uncompressed 24-bit BMP. Unset (the
+# default) uses logo/bootsplash.bmp; empty ("") uses coreboot's hare.
+#BOOTSPLASH=/path/to/logo.bmp
+
 # If empty, default grub.cfg (from this repo) will be used. Skip if you don't use GRUB.
 GRUB_CFG_PATH=
 

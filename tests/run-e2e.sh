@@ -202,14 +202,27 @@ mmga status > "$T/out.txt" 2>&1 && grep -q "Next step:.*prepare-stage1" "$T/out.
 
 section "build stage 1 and stage 2"
 expect_fail "build-stage1 before prepare-stage1" mmga build-stage1
+MMGA_WORK_DIR="$T/work dir" expect_fail "config-stage1 refuses a work directory with a space" mmga config-stage1
+rm -rf "$T/work dir"
 expect_ok "prepare-stage1" mmga prepare-stage1
 expect_ok "build-stage1" mmga build-stage1
 # A VBT saved from the Apple firmware must end up in stage 2.
 mkdir -p "$MMGA_WORK_DIR/oem/info"
 { printf '$VBT IVYBRIDGE        '; head -c 6000 /dev/urandom; } > "$MMGA_WORK_DIR/oem/info/i915_vbt.bin"
 expect_ok "prepare-stage2" mmga prepare-stage2
+if [[ "$PAYLOAD" == "edk2" ]]; then
+    BOOTSPLASH="$MMGA_DIR/grub.cfg" expect_fail "config-stage2 refuses a boot logo that isn't a BMP" mmga config-stage2
+    BOOTSPLASH="$T/missing.bmp" expect_fail "config-stage2 refuses a missing boot logo" mmga config-stage2
+fi
 expect_ok "build-stage2" mmga build-stage2
 "$CBFSTOOL" "$MMGA_WORK_DIR/stage2.rom" print | tee "$T/stage2-cbfs.txt"
+stamp="$(git -C "$COREBOOT_PATH" rev-parse --absolute-git-dir)/mmga-fetch"
+mv "$stamp" "$stamp.bak"
+cp "$MMGA_WORK_DIR/stage2.rom" "$T/stage2.rom.before"
+expect_fail "build-stage2 refuses a tree fetched by another mmga version" mmga build-stage2
+cmp -s "$T/stage2.rom.before" "$MMGA_WORK_DIR/stage2.rom" && pass "the refused build kept stage2.rom" ||
+    fail "the refused build removed stage2.rom"
+mv "$stamp.bak" "$stamp"
 "$CBFSTOOL" "$MMGA_WORK_DIR/stage1-coreboot.rom" print | tee "$T/stage1-cbfs.txt"
 
 # ------------------------------------------------------- stage1 refusals ---
@@ -367,9 +380,13 @@ for c in CONFIG_BOARD_APPLE_MACBOOKAIR5_2=y CONFIG_USE_NATIVE_RAMINIT=y CONFIG_U
     grep -qx "$c" "$T/config" && pass "final ROM: $c" || fail "final ROM lacks $c"
 done
 if [[ "$PAYLOAD" == "edk2" ]]; then
-    for c in CONFIG_GENERIC_LINEAR_FRAMEBUFFER=y CONFIG_SMMSTORE=y; do
-        grep -qx "$c" "$T/config" && pass "final ROM: $c" || fail "final ROM lacks $c"
+    for c in CONFIG_GENERIC_LINEAR_FRAMEBUFFER=y CONFIG_SMMSTORE=y CONFIG_EDK2_SECURE_BOOT_SUPPORT=y \
+             CONFIG_DRIVERS_OPTION_CFR=y CONFIG_USE_UEFI_VARIABLE_STORE=y \
+             "CONFIG_EDK2_BOOTSPLASH_FILE=\"$MMGA_DIR/logo/bootsplash.bmp\""; do
+        grep -qxF "$c" "$T/config" && pass "final ROM: $c" || fail "final ROM lacks $c"
     done
+    grep -q "^CONFIG_EDK2_SECURE_BOOT_DEFAULT_ENABLE=y" "$T/config" &&
+        fail "Secure Boot enabled by default" || pass "final ROM: Secure Boot off until enabled in setup"
 fi
 for c in CONFIG_CONSOLE_SERIAL=y CONFIG_BOOTMEDIA_SMM_BWP=y CONFIG_LOCK_MANAGEMENT_ENGINE=y; do
     grep -qx "$c" "$T/config" && fail "final ROM has $c" || pass "final ROM: no $c"

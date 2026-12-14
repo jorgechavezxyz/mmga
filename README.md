@@ -95,6 +95,17 @@ do the same manually.
 - **edk2 (UEFI) payload** for stage 2 (`PAYLOAD=edk2`, MrChromebox's tree).
   Stage 1 must still use GRUB or SeaBIOS (`STAGE1_PAYLOAD`), because edk2
   doesn't fit in the stage 1 space.
+- **Firmware setup menu (edk2).** The MacBook Air 5,2 port now has a setup
+  menu (coreboot's CFR options), shown by edk2's graphical setup screen.
+  Settings are saved in flash (SMMSTORE). See
+  [The edk2 setup menu](#the-edk2-setup-menu).
+- **Boot logo.** edk2 shows `logo/bootsplash.bmp` instead of coreboot's
+  hare. Use your own with `BOOTSPLASH` in `config.inc`.
+- **Stricter coreboot tree check.** `fetch` records which patches it applied;
+  builds refuse a tree fetched by another mmga version. After updating mmga,
+  run `./mmga fetch` again.
+- **No spaces in paths.** coreboot's build can't handle spaces in the mmga,
+  work or coreboot directory, so mmga refuses them up front.
 - **grub.cfg fixes.** It loads `usb_keyboard`, because the MacBook Air
   keyboard is USB, not PS/2. It also loads the LUKS2/LVM/GPT modules and
   searches `EFI/<distro>/grub.cfg`.
@@ -400,7 +411,32 @@ boards.
   the keyboard was confirmed working with SeaBIOS 1.17.0 on a MacBook Air
   5,2.
 * **edk2** (`PAYLOAD=edk2`, stage 2 only) gives you UEFI, so existing EFI
-  installs keep booting. It's built from MrChromebox's edk2 tree.
+  installs keep booting. It's built from MrChromebox's edk2 tree, with a
+  graphical setup menu, a boot menu and Secure Boot support. Before flashing
+  stage 2, make sure your EFI partition has the fallback boot file
+  (`EFI/BOOT/BOOTX64.EFI`; on Debian/Ubuntu `sudo grub-install --removable`
+  creates it), so edk2 finds your system on its first boot.
+
+#### The edk2 setup menu
+
+Press F2 during the boot logo for the boot manager, which also leads to the setup pages. Besides edk2's own pages (boot
+order, Secure Boot), the MacBook Air 5,2 has:
+
+| Page | Option | Default | What it does |
+|---|---|---|---|
+| Processor | Hyper-Threading | on | Turns off the second thread of each core. |
+| Processor | Bi-directional PROCHOT# | on | Off: the CPU ignores the SMC's "slow down" signal, which the SMC sends when there's no battery (the CPU then stays at 800 MHz). Without a battery, the charger may then cut out under load and the laptop turns off. The CPU's own thermal protection always stays on. |
+| Graphics | IGD UMA Size | 32M | RAM reserved for the GPU before the OS starts. Linux and Windows allocate more themselves. |
+| Power | Restore AC Power Loss | off | With no battery: whether plugging in the charger turns the laptop on. |
+
+- **Secure Boot** is supported but off. edk2's default keys (PK, KEK, db,
+  dbx) are enrolled on first boot. Turn it on only if your system boots with
+  Secure Boot (signed shim and kernel); otherwise turn it off again in the
+  same menu.
+- Settings, boot entries and Secure Boot keys are stored in flash. Flashing
+  stage 2 again, or anything else, resets them.
+- If a setting stops the laptop from booting, the same menu can undo it.
+  Nothing in this menu can lock or brick the flash.
 
 The stage 1 payload has to boot a Linux system on which you can run stage 2.
 Prepare a live USB drive, and back up the whole mmga directory after stage 1
@@ -421,6 +457,8 @@ Before you start, update the variables in `config.inc`:
   `"-c CHIP_MODEL"` here
 - **`STAGE2_USE_FULL_ME`**: set to `1` if you want the original Intel ME
   image in the final ROM
+- **`BOOTSPLASH`**: edk2 only; the boot logo, an uncompressed 24-bit BMP.
+  Unset uses `logo/bootsplash.bmp`, `BOOTSPLASH=""` uses coreboot's logo
 
 #### stage1
 

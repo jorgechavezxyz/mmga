@@ -32,6 +32,8 @@ WORK_DIR="${MMGA_WORK_DIR:-$DIR/work}"
 mkdir -p "$WORK_DIR"
 WORK_DIR="$(cd "$WORK_DIR" && pwd)"
 PATCHES_DIR="$DIR/patches"
+# Boot logo of the edk2 payload. config.inc may override it.
+BOOTSPLASH="${BOOTSPLASH-$DIR/logo/bootsplash.bmp}"
 
 # Prefix for /sys and /proc, only used by the test suite.
 SYSROOT="${MMGA_TEST_ROOT:-}"
@@ -55,6 +57,11 @@ fi
 declare -A MODEL_DMI=(
     [macbookair4_2]="MacBookAir4,2"
     [macbookair5_2]="MacBookAir5,2"
+)
+
+# Boards whose patches add a firmware setup menu (CFR) for edk2.
+declare -A MODEL_HAS_SETUP_MENU=(
+    [macbookair5_2]=1
 )
 
 # Kconfig symbol of the board, used to check that a ROM was built for it.
@@ -165,6 +172,22 @@ validate_payloads() {
        [ -n "$GRUB_CFG_PATH" ] && [ ! -f "$GRUB_CFG_PATH" ]; then
         die "GRUB_CFG_PATH: $GRUB_CFG_PATH not found"
     fi
+    if [[ "$PAYLOAD" == "edk2" ]] && [ -n "$BOOTSPLASH" ]; then
+        check_bootsplash "$BOOTSPLASH"
+    fi
+}
+
+# edk2 shows only uncompressed 24-bit BMPs; anything else fails silently
+# (no logo) or, worse, breaks the build late.
+check_bootsplash() {
+    local f="$1"
+    [ -f "$f" ] || die "BOOTSPLASH: $f not found"
+    local hdr
+    hdr=$(od -An -tx1 -N 32 -v "$f" | tr -d ' \n')
+    [[ "${hdr:0:4}" == "424d" ]] || die "BOOTSPLASH: $f is not a BMP file"
+    [[ "${hdr:56:4}" == "1800" ]] ||
+        die "BOOTSPLASH: $f must be a 24-bit BMP (e.g. convert in.png -type truecolor BMP3:out.bmp)"
+    (( $(filesize "$f") <= 4 * 1024 * 1024 )) || die "BOOTSPLASH: $f is bigger than 4 MiB"
 }
 
 # $1: config variable name
@@ -178,6 +201,17 @@ validate_executable() {
         fi
         die "$var: \"$path\" not found or not executable"
     fi
+}
+
+# coreboot's Makefiles split paths at spaces, so a build with one in the
+# mmga, work or coreboot directory fails late and confusingly.
+check_build_paths() {
+    local var
+    for var in DIR WORK_DIR COREBOOT_PATH BOOTSPLASH; do
+        if [[ "${!var}" == *[[:space:]]* ]]; then
+            die "$var (\"${!var}\") contains a space, which coreboot's build can't handle. Move it to a path without spaces."
+        fi
+    done
 }
 
 validate_coreboot_path() {
@@ -213,8 +247,27 @@ validate_coreboot_tree() {
         else
             die "coreboot tree is on \"$actual\", expected \"$expected\". Run \"./mmga fetch\"."
         fi
+    elif [[ "$(cat "$(fetch_stamp)" 2>/dev/null)" != "$(tree_fingerprint)" ]]; then
+        # Same branch, but fetched with other patches (an older mmga) or
+        # changed since.
+        if [[ "${MMGA_ALLOW_CUSTOM_TREE:-0}" == "1" ]]; then
+            echowarn "coreboot tree differs from what \"./mmga fetch\" made (allowed)"
+        else
+            die "The coreboot tree doesn't match patches/$MODEL (fetched by another mmga version, or changed since). Run \"./mmga fetch\" again."
+        fi
     fi
     coreboot_check_board
+}
+
+# Written by fetch: which patches were applied, and the commit they made.
+fetch_stamp() {
+    echo "$(git -C "$COREBOOT_PATH" rev-parse --absolute-git-dir)/mmga-fetch"
+}
+
+tree_fingerprint() {
+    local patches
+    patches=$(cat "$PATCHES_DIR/$MODEL"/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1)
+    echo "$patches $(git -C "$COREBOOT_PATH" rev-parse HEAD)"
 }
 
 # $1: "flash" if the flash chip is about to be written
@@ -739,6 +792,20 @@ verify_rom() {
                 "CONFIG_USE_NATIVE_RAMINIT=y"; do
         grep -qxF "$want" "$tmp/config" || die "$rom: build config lacks $want"
     done
+    if [[ "$payload" == "edk2" ]]; then
+        # edk2 keeps its variables (boot order, Secure Boot keys, the setup
+        # menu's options) in SMMSTORE; without it, nothing is saved.
+        want="CONFIG_SMMSTORE=y CONFIG_EDK2_SECURE_BOOT_SUPPORT=y"
+        if [[ "${MODEL_HAS_SETUP_MENU[$MODEL]}" == "1" ]]; then
+            want+=" CONFIG_DRIVERS_OPTION_CFR=y CONFIG_USE_UEFI_VARIABLE_STORE=y"
+        fi
+        for want in $want; do
+            grep -qxF "$want" "$tmp/config" || die "$rom: build config lacks $want"
+        done
+        if grep -q "^CONFIG_EDK2_SECURE_BOOT_DEFAULT_ENABLE=y" "$tmp/config"; then
+            die "$rom: Secure Boot would be on at first boot; unsigned kernels wouldn't boot"
+        fi
+    fi
     for f in CONFIG_LOCK_MANAGEMENT_ENGINE CONFIG_BOOTMEDIA_SMM_BWP CONFIG_USE_ME_CLEANER \
              CONFIG_BOOTMEDIA_LOCK_WHOLE_RO CONFIG_BOOTMEDIA_LOCK_WHOLE_NO_ACCESS \
              CONFIG_BOOTMEDIA_LOCK_WPRO_VBOOT_RO; do
@@ -836,11 +903,19 @@ config_write_payload() {
         edk2)
             echo "CONFIG_PAYLOAD_EDK2=y" >> "$file"
             echo "CONFIG_EDK2_REPO_MRCHROMEBOX=y" >> "$file"
+            # Secure Boot can be turned on in the setup menu; it stays off
+            # until then, so unsigned kernels keep booting.
+            echo "CONFIG_EDK2_SECURE_BOOT_SUPPORT=y" >> "$file"
+            echo "# CONFIG_EDK2_SECURE_BOOT_DEFAULT_ENABLE is not set" >> "$file"
+            if [ -n "$BOOTSPLASH" ]; then
+                echo "CONFIG_EDK2_BOOTSPLASH_FILE=\"$BOOTSPLASH\"" >> "$file"
+            fi
             ;;
     esac
 }
 
 prepare_config_stage1() {
+    check_build_paths
     local file="$WORK_DIR/config"
     [ -f "$WORK_DIR/stage1/flashregion_2_intel_me.bin" ] ||
         die "Run \"./mmga prepare-stage1\" first."
@@ -856,6 +931,7 @@ EOF
 }
 
 prepare_config_stage2() {
+    check_build_paths
     local file="$WORK_DIR/config"
     cp "$DIR/config/$MODEL" "$file"
     config_write_common "$file"
@@ -1326,6 +1402,7 @@ case "$ACTION" in
             echotitle "Updating submodules..."
             git submodule update --init --checkout
         )
+        tree_fingerprint > "$(fetch_stamp)"
         coreboot_check_board
         echotitle "Done. coreboot is on branch $branch."
         ;;
@@ -1458,7 +1535,13 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
         validate_payloads
         validate_executable IFDTOOL "$IFDTOOL"
         validate_executable CBFSTOOL "$CBFSTOOL"
+        # Before deleting the previous ROM: a failed check keeps it.
+        validate_coreboot_tree
         rm -f "$WORK_DIR/stage1-coreboot.rom" "$WORK_DIR/stage1.rom"
+        # Always build the stage 1 payload from the current sources: a cached
+        # one may come from another coreboot or mmga version. build-stage2
+        # reuses the one built here.
+        rm -f "$WORK_DIR/$STAGE1_PAYLOAD.elf"
         prepare_config_stage1
         build_coreboot "$STAGE1_PAYLOAD"
 
@@ -1544,6 +1627,8 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
         validate_payloads
         validate_executable IFDTOOL "$IFDTOOL"
         validate_executable CBFSTOOL "$CBFSTOOL"
+        # Before deleting the previous ROM: a failed check keeps it.
+        validate_coreboot_tree
         rm -f "$WORK_DIR/stage2.rom"
         prepare_config_stage2
         build_coreboot "$PAYLOAD"
