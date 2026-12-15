@@ -125,6 +125,8 @@ jobs:
           for p in $pkgs; do
             # The live system has these already; never replace its libc etc.
             apt-cache show "$p" 2>/dev/null | grep -qE '^(Priority: (required|important)|Essential: yes)' && continue
+            # Part of every Debian system; mmga never installs these anyway.
+            case "$p" in libc6|libgcc-s1|gcc-*-base|libudev1|zlib1g|libcap2) continue ;; esac
             keep="$keep $p"
           done
           echo "packages:$keep"
@@ -154,15 +156,17 @@ jobs:
               tests/run-e2e.sh "$1" "$2"
           done
       - name: Make the archive
+        # In the workspace: the release action resolves paths there.
         run: |
-          cd "$RUNNER_TEMP"
-          tar czf "mmga-${GITHUB_REF_NAME}-macbookair5_2.tar.gz" "mmga-${GITHUB_REF_NAME}"
-          sha256sum "mmga-${GITHUB_REF_NAME}-macbookair5_2.tar.gz" > "mmga-${GITHUB_REF_NAME}-macbookair5_2.tar.gz.sha256"
+          mkdir -p dist
+          tar czf "dist/mmga-${GITHUB_REF_NAME}-macbookair5_2.tar.gz" -C "$RUNNER_TEMP" "mmga-${GITHUB_REF_NAME}"
+          (cd dist && sha256sum "mmga-${GITHUB_REF_NAME}-macbookair5_2.tar.gz" > "mmga-${GITHUB_REF_NAME}-macbookair5_2.tar.gz.sha256")
+          ls -l dist
       - uses: softprops/action-gh-release@v2
         with:
           prerelease: true
           name: mmga ${{ github.ref_name }} (coreboot 26.09) - untested on hardware
           body_path: .github/release-notes.md
           files: |
-            ${{ runner.temp }}/mmga-${{ github.ref_name }}-macbookair5_2.tar.gz
-            ${{ runner.temp }}/mmga-${{ github.ref_name }}-macbookair5_2.tar.gz.sha256
+            dist/mmga-${{ github.ref_name }}-macbookair5_2.tar.gz
+            dist/mmga-${{ github.ref_name }}-macbookair5_2.tar.gz.sha256

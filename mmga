@@ -1457,12 +1457,18 @@ install_deps() {
     local debs=()
     if [ -d "$DIR/debs" ] && [[ "$(cut -d. -f1 /etc/debian_version 2>/dev/null)" == \
           "$(cat "$DIR/debs/DEBIAN_VERSION" 2>/dev/null)" ]]; then
-        debs=("$DIR"/debs/*.deb)
+        # Only packages that aren't installed at all: never replace (or
+        # downgrade) anything the system already has, such as libc6.
+        local deb pkg
+        for deb in "$DIR"/debs/*.deb; do
+            pkg=$(dpkg-deb -f "$deb" Package 2>/dev/null) || continue
+            dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" ||
+                debs+=("$deb")
+        done
     fi
     if [ ${#debs[@]} -gt 0 ] && [[ " ${need[*]} " != *" python3 "* ]]; then
         echotitle "Installing flashrom from the kit (no internet needed)..."
         sudo apt-get install -y --no-download "${debs[@]}" ||
-            sudo dpkg -i "${debs[@]}" ||
             die "Couldn't install the kit's packages. Connect to the internet and run: sudo apt install ${need[*]}"
     else
         echotitle "Installing ${need[*]} (needs internet)..."
