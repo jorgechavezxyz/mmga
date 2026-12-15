@@ -1,5 +1,14 @@
 # mmga: Make MacBook Great Again (2026 refresh)
 
+> [!CAUTION]
+> **The first hardware test of this fork bricked the machine.** On
+> 2026-12-14 a MacBookAir5,2 flashed with v0.5-rc1 (stage 1, GRUB) did not
+> boot: no display, no backlight. The flash itself verified correctly; the
+> image fails at power-on. The cause is unknown. Details:
+> [field report](docs/reports/2026-12-14-macbookair5_2-no-boot/README.md).
+> **Do not flash any release of this fork unless an SPI programmer is
+> connected and you have verified you can read the chip with it.**
+
 > **Read this first.** This is an unofficial fork of
 > [gch1p/mmga](https://github.com/gch1p/mmga). The original author asks people
 > [not to use mmga](https://ch1p.io/coreboot-macbook-support/). The MacBook

@@ -27,7 +27,7 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 # shellcheck source=config.inc
 . "${MMGA_CONFIG:-$DIR/config.inc}"
 
-VERSION="0.4"
+VERSION="0.5"
 WORK_DIR="${MMGA_WORK_DIR:-$DIR/work}"
 mkdir -p "$WORK_DIR"
 WORK_DIR="$(cd "$WORK_DIR" && pwd)"
@@ -1588,6 +1588,8 @@ ask_yn() {
 }
 
 install_preflight() {
+    # Stage 2 is flashed from coreboot; only the stage 1 path needs this.
+    grep -qi coreboot <<< "$(bios_vendor)" || require_programmer
     check_machine
     # Work done in a live system's RAM is gone at the next power off, and the
     # dump in it may be the only copy of the Apple firmware.
@@ -1617,6 +1619,17 @@ Plug in a USB drive and run \"./mmga setup-usb\" first."
         confirm "Do you accept this risk?" || { echo "Exiting."; exit 1; }
         export MMGA_ALLOW_NO_BATTERY=1
     fi
+}
+
+# The only hardware test so far (2026-12-14, v0.5-rc1) did not boot after
+# stage 1, and without a programmer that is unrecoverable.
+require_programmer() {
+    [[ "${MMGA_I_HAVE_A_PROGRAMMER:-0}" == "1" ]] && return 0
+    die "Refusing to flash. The first hardware test of this fork's images did not
+boot after stage 1 and could not be recovered without an SPI programmer.
+See docs/reports/2026-12-14-macbookair5_2-no-boot/README.md.
+Only continue with an SPI programmer connected and a verified read of the
+chip, then set MMGA_I_HAVE_A_PROGRAMMER=1."
 }
 
 has_battery() {
@@ -2038,6 +2051,7 @@ won't be replaced. Set MMGA_REDUMP=1 to dump again (the old directory is kept)."
         ;;
 
     flash-stage1)
+        require_programmer
         check_machine flash
         validate_executable FLASHROM "$FLASHROM"
         validate_executable IFDTOOL "$IFDTOOL"

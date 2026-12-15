@@ -1,3 +1,9 @@
+> [!CAUTION]
+> **Do not flash this without an SPI programmer.** The first hardware test
+> (MacBookAir5,2, v0.5-rc1) did not boot after stage 1 and could not be
+> recovered without one. See the
+> [field report](https://github.com/jorgechavezxyz/mmga/blob/coreboot-26.09/docs/reports/2026-12-14-macbookair5_2-no-boot/README.md).
+
 > **Pre-release: not tested on real hardware yet.** Every step is tested in CI against a simulated flash chip, but nobody has booted this build on a MacBook Air 5,2. If coreboot doesn't start on the first power-on, only an external SPI programmer can recover the laptop. Read the README's Warning section first.
 
 ### Quick start (Debian 13 live USB)

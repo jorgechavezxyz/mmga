@@ -50,6 +50,7 @@ summary() { echo; echo "passed: $PASS, failed: $FAIL"; }
 export MMGA_CONFIG="$T/config.inc"
 export MMGA_WORK_DIR="$T/work"
 export MMGA_TEST_ROOT="$T/root"
+export MMGA_I_HAVE_A_PROGRAMMER=1
 export MOCK_CHIP="$T/chip.bin"
 export MOCK_PROTECT="$T/protect.txt"
 export MOCK_LOG="$T/flashrom.log"
@@ -295,6 +296,8 @@ mmga status > "$T/out.txt" 2>&1 && grep -q "Next step:.*flash-stage1" "$T/out.tx
     pass "status points to flash-stage1" || { cat "$T/out.txt"; fail "status before flashing"; }
 
 section "flash-stage1 safety checks"
+expect_fail "flash-stage1 refuses without MMGA_I_HAVE_A_PROGRAMMER" \
+    env MMGA_I_HAVE_A_PROGRAMMER=0 "$MMGA_DIR/mmga" flash-stage1
 set_machine "MacBookAir5,2" "Apple Inc." 1 15
 expect_fail "flash-stage1 refuses with a low battery" mmga_yes flash-stage1
 set_machine "MacBookAir5,2" "Apple Inc." 1 80 2
